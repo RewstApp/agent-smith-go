@@ -1256,6 +1256,7 @@ func printFleetHealth(props *mqtt.ReportedProperties, err error, withOutput bool
 		dprintln("    process: not in this report (written by an agent that does not sample it)")
 	}
 	printUpdateHealth(health.Update)
+	printLastUpdate(health.LastUpdate)
 	if len(health.Plugins) == 0 {
 		dprintln("    plugins: none")
 	}
@@ -1306,6 +1307,25 @@ func printUpdateHealth(u *mqtt.UpdateHealth) {
 		line += " checked_at=" + u.CheckedAt
 	} else {
 		line += " (not checked yet)"
+	}
+	if u.Skipped {
+		line += " skipped (an update to it was rolled back)"
+	}
+	dprintln(line)
+}
+
+// printLastUpdate prints how the last auto-update ended (sc-132989).
+func printLastUpdate(u *mqtt.LastUpdateHealth) {
+	if u == nil {
+		dprintln("    last update: none recorded")
+		return
+	}
+	line := fmt.Sprintf("    last update: %s -> %s outcome=%s", u.From, u.To, u.Outcome)
+	if u.At != "" {
+		line += " at=" + u.At
+	}
+	if u.Reason != "" {
+		line += fmt.Sprintf(" reason=%q", u.Reason)
 	}
 	dprintln(line)
 }

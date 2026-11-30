@@ -127,6 +127,7 @@ func runConfig(params *configContext) error {
 	response.Configuration.CommandHeartbeatSeconds = tuningPtr(
 		params.Tuning.CommandHeartbeatSeconds,
 	)
+	response.Configuration.UpdateVerifySeconds = tuningPtr(params.Tuning.UpdateVerifySeconds)
 
 	// Create the data directory. EnsureSecureDir (rather than a bare MkdirAll)
 	// is what locks it to 0700 on Linux/macOS on both a fresh install and a

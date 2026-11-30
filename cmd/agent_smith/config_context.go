@@ -53,6 +53,7 @@ type tuningFlags struct {
 	LogMaxFiles                     int
 	HealthReportIntervalSeconds     int
 	CommandHeartbeatSeconds         int
+	UpdateVerifySeconds             int
 	// provided records which tuning flag names the operator explicitly set. It is
 	// populated from flag.FlagSet.Visit after parsing so validation can flag an
 	// explicitly-provided non-positive value (e.g. --worker-count -1) even when it
@@ -76,6 +77,7 @@ var tuningFlagNames = []string{
 	"log-max-files",
 	"health-report-interval-seconds",
 	"command-heartbeat-seconds",
+	"update-verify-seconds",
 }
 
 // captureProvided records which tuning flags were explicitly set on fs so that
@@ -175,6 +177,12 @@ func bindTuningFlags(fs *flag.FlagSet, t *tuningFlags) {
 		tuningFlagUnset,
 		"Seconds between device-twin progress heartbeats for a running command; unset falls back to the default (30) (positive integer)",
 	)
+	fs.IntVar(
+		&t.UpdateVerifySeconds,
+		"update-verify-seconds",
+		tuningFlagUnset,
+		"Seconds an auto-update waits for the new release to subscribe before it reinstalls the previous one; unset falls back to the default (300) (positive integer)",
+	)
 }
 
 // validate rejects any tuning flag that was explicitly provided with a
@@ -198,6 +206,7 @@ func (t tuningFlags) validate() error {
 		{"log-max-files", t.LogMaxFiles},
 		{"health-report-interval-seconds", t.HealthReportIntervalSeconds},
 		{"command-heartbeat-seconds", t.CommandHeartbeatSeconds},
+		{"update-verify-seconds", t.UpdateVerifySeconds},
 	}
 	for _, c := range checks {
 		if !t.provided[c.name] {

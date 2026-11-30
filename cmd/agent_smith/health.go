@@ -77,6 +77,7 @@ func (svc *serviceContext) healthSnapshot(
 	}
 	h.Process = svc.processHealth(ctx, logger)
 	h.Update = svc.updateHealth()
+	h.LastUpdate = svc.lastUpdateHealth()
 	return h
 }
 
@@ -103,6 +104,7 @@ func (svc *serviceContext) updateHealth() *mqtt.UpdateHealth {
 	if status != nil {
 		u.Available = status.Available
 		u.Version = status.Version
+		u.Skipped = status.Skipped
 		if !status.CheckedAt.IsZero() {
 			u.CheckedAt = status.CheckedAt.UTC().Format(time.RFC3339)
 		}

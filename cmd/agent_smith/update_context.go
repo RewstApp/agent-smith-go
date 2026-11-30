@@ -52,6 +52,18 @@ type updateContext struct {
 	// process to exit. Zero values select the documented defaults, so nothing
 	// outside tests ever sets it.
 	exitWait exitWaitOptions
+	// updatesDir replaces the org's updates directory, and guardHook sees the
+	// rollback guard before it is used (sc-132989). Tests only.
+	updatesDir string
+	guardHook  func(*updateGuard)
+}
+
+// resolvedUpdatesDir is the org's updates directory, or the one a test set.
+func (params *updateContext) resolvedUpdatesDir() string {
+	if params.updatesDir != "" {
+		return params.updatesDir
+	}
+	return agent.GetUpdatesDirectory(params.OrgId)
 }
 
 // newUpdateFlagSet builds the flag set for update mode, binding flags to the

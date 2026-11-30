@@ -3,7 +3,9 @@
 package e2e
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -96,9 +98,11 @@ type releaseStub struct {
 	tag         string
 	assetName   string
 	assetDigest string
-	mu          sync.Mutex
-	ok          bool
-	requests    []releaseRequest
+	// assetBody is what the download serves; nil serves stubAssetContent.
+	assetBody []byte
+	mu        sync.Mutex
+	ok        bool
+	requests  []releaseRequest
 	// prereleases are served by the releases list only (sc-129692), the way
 	// GitHub's releases/latest never answers with a pre-release: the beta
 	// channel sees them, the stable channel does not.
@@ -120,7 +124,11 @@ func newReleaseStub(t *testing.T, tag, assetName, assetDigest string) *releaseSt
 	mux.HandleFunc("/download", func(w http.ResponseWriter, r *http.Request) {
 		s.record(r.URL.Path, true)
 		w.Header().Set("Content-Type", "application/octet-stream")
-		_, _ = w.Write([]byte(stubAssetContent))
+		body := []byte(stubAssetContent)
+		if s.assetBody != nil {
+			body = s.assetBody
+		}
+		_, _ = w.Write(body)
 	})
 	release := func(id int, tag string, prerelease bool) map[string]any {
 		assets := []map[string]any{}
@@ -171,6 +179,17 @@ func newReleaseStub(t *testing.T, tag, assetName, assetDigest string) *releaseSt
 	})
 	s.srv = httptest.NewServer(mux)
 	t.Cleanup(s.srv.Close)
+	return s
+}
+
+// newBinaryReleaseStub serves body as the release's asset under tag, with
+// the sha256 digest GitHub would have computed for it, so the auto-updater
+// downloads, verifies and runs it (sc-132989).
+func newBinaryReleaseStub(t *testing.T, tag, assetName string, body []byte) *releaseStub {
+	t.Helper()
+	sum := sha256.Sum256(body)
+	s := newReleaseStub(t, tag, assetName, "sha256:"+hex.EncodeToString(sum[:]))
+	s.assetBody = body
 	return s
 }
 

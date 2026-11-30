@@ -315,6 +315,9 @@ type UpdateStatus struct {
 	// WindowOpensAt is when the update window next opens while the updater
 	// waits for it with a newer release in hand; zero otherwise.
 	WindowOpensAt time.Time
+	// Skipped is set when Version is a release an earlier auto-update to was
+	// rolled back from (sc-132989): it is not installed again.
+	Skipped bool
 }
 
 // WithUpdateStatus makes the updater report each check's outcome and its
@@ -728,6 +731,30 @@ func (u *defaultUpdater) Run(ctx context.Context) error {
 			return nil
 		}
 
+		// A release this endpoint already updated to and rolled back from
+		// (sc-132989) is not installed again: it would fail the same way. The
+		// skip lasts until the channel points at another release.
+		if rec := u.lastUpdate(); rec.Skips(release.TagName) {
+			u.report(UpdateStatus{
+				CheckedAt: checkedAt,
+				Available: true,
+				Version:   release.TagName,
+				Skipped:   true,
+			})
+			u.logger.Info(
+				"Skipping the release: an update to it was rolled back on this endpoint; waiting for a newer one",
+				"version",
+				release.TagName,
+				"outcome",
+				rec.Outcome,
+				"at",
+				rec.At.Format(time.RFC3339),
+				"reason",
+				rec.Reason,
+			)
+			return nil
+		}
+
 		// The update window (sc-132993) gates the download and the restart,
 		// not the check: a newer release found outside it is reported and
 		// waited for, then checked again once the window opens - or the
@@ -769,6 +796,19 @@ func (u *defaultUpdater) Run(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// lastUpdate is the record of the last auto-update the --update helper kept
+// in the updates directory (sc-132989), or nil. An unreadable record is a
+// Warn and no skip: refusing every release over a corrupt file would strand
+// the endpoint on its current version.
+func (u *defaultUpdater) lastUpdate() *LastUpdate {
+	rec, err := ReadLastUpdate(u.updatesDir)
+	if err != nil {
+		u.logger.Warn("Failed to read the last update record", "dir", u.updatesDir, "error", err)
+		return nil
+	}
+	return rec
 }
 
 // clock is the wall clock the update window is read against.

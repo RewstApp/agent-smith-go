@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -57,6 +58,36 @@ const (
 // left behind by the move.
 func GetUpdatesDirectory(orgId string) string {
 	return filepath.Join(GetDataDirectory(orgId), "updates")
+}
+
+// IsDownloadedInstaller reports whether path is an installer Download wrote
+// into updatesDir: the file the auto-updater starts as the --update helper
+// (sc-132989). The helper tells an auto-update from an update someone ran by
+// hand this way, since it has to work whatever release started it, and an
+// older one passes it nothing that says so. Only the agent writes into the
+// directory (0700, owned by the agent's account).
+func IsDownloadedInstaller(path, updatesDir string) bool {
+	if path == "" || updatesDir == "" || !isInstallerFile(filepath.Base(path)) {
+		return false
+	}
+	return sameDirectory(filepath.Dir(path), updatesDir)
+}
+
+// sameDirectory compares two directory paths after cleaning them and
+// resolving symlinks where that works, case-insensitively on Windows.
+func sameDirectory(a, b string) bool {
+	resolve := func(p string) string {
+		p = filepath.Clean(p)
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return p
+	}
+	a, b = resolve(a), resolve(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // SweepStaleInstallers removes downloaded installer binaries left in dir by

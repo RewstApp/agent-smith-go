@@ -130,6 +130,11 @@ type Device struct {
 	// the device twin (sc-129689). When unset (or non-positive) the agent falls
 	// back to DefaultCommandHeartbeatInterval.
 	CommandHeartbeatSeconds *int `json:"command_heartbeat_seconds,omitempty"`
+	// UpdateVerifySeconds optionally overrides how long the auto-update
+	// helper waits for the release it installed to subscribe before it
+	// reinstalls the previous one (sc-132989). When unset (or non-positive)
+	// the helper falls back to DefaultUpdateVerifyTimeout.
+	UpdateVerifySeconds *int `json:"update_verify_seconds,omitempty"`
 	// ProxyURL optionally routes every outbound connection - the MQTT
 	// WebSocket transport, postbacks, the config fetch and auto-updates -
 	// through an HTTP proxy (sc-129691). When empty the agent honours
@@ -372,6 +377,22 @@ func (d Device) ResolvedCommandHeartbeatInterval() time.Duration {
 		return time.Duration(*d.CommandHeartbeatSeconds) * time.Second
 	}
 	return DefaultCommandHeartbeatInterval
+}
+
+// DefaultUpdateVerifyTimeout is how long the auto-update helper waits for
+// the release it installed to subscribe when UpdateVerifySeconds is unset
+// (sc-132989): a healthy agent subscribes within seconds of starting, and an
+// endpoint left on a release that cannot is offline for no longer than this.
+const DefaultUpdateVerifyTimeout = 5 * time.Minute
+
+// ResolvedUpdateVerifyTimeout returns the auto-update verification window,
+// honoring the per-device override when set to a positive value and falling
+// back to DefaultUpdateVerifyTimeout otherwise. Always positive.
+func (d Device) ResolvedUpdateVerifyTimeout() time.Duration {
+	if d.UpdateVerifySeconds != nil && *d.UpdateVerifySeconds > 0 {
+		return time.Duration(*d.UpdateVerifySeconds) * time.Second
+	}
+	return DefaultUpdateVerifyTimeout
 }
 
 // ResolvedHealthReportInterval returns the fleet-health re-publish interval,
