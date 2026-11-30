@@ -182,3 +182,41 @@ func TestTimeoutResultBytesOmitsTruncationWhenComplete(t *testing.T) {
 		t.Errorf("byte counts emitted for untruncated output: %s", b)
 	}
 }
+
+func TestCancelResultBytes_NamesTheTargetAndOutcome(t *testing.T) {
+	logger := hclog.NewNullLogger()
+	for _, tc := range []struct {
+		outcome   CancelOutcome
+		wantError bool
+	}{
+		{CancelRunning, false},
+		{CancelQueued, false},
+		{CancelNotFound, true},
+	} {
+		b := CancelResultBytes(logger, "abc:123", tc.outcome)
+		assertCompactJSON(t, b)
+		var out map[string]any
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out["cancel_target"] != "abc:123" || out["cancel_outcome"] != string(tc.outcome) {
+			t.Errorf("%s: %s", tc.outcome, b)
+		}
+		if (out["error"] != "") != tc.wantError {
+			t.Errorf("%s: error %q, want error=%v", tc.outcome, out["error"], tc.wantError)
+		}
+		if _, ok := out["cancelled"]; ok {
+			t.Errorf("%s: the request's own result must not claim it was cancelled: %s",
+				tc.outcome, b)
+		}
+	}
+}
+
+func TestCancelledBeforeStartResultBytes(t *testing.T) {
+	b := CancelledBeforeStartResultBytes(hclog.NewNullLogger())
+	assertCompactJSON(t, b)
+	want := `{"error":"command cancelled before it started","output":"","cancelled":true}`
+	if string(b) != want {
+		t.Errorf("got %s, want %s", b, want)
+	}
+}

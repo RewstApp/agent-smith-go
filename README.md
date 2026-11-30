@@ -218,6 +218,7 @@ Send a JSON document as the C2D message body:
 | `commands` | string | the script encoded UTF-16LE **without a byte-order mark**, then base64. The agent decodes it and writes it to a file it runs (`-File` for PowerShell, `bash <file>` otherwise): a BOM becomes a stray character at the top of the script, a `#!` line is ignored, and plain base64 of UTF-8 (or any text that happens to be valid base64, such as `hostname`) runs as garbage |
 | `interpreter_override` | string | `"pwsh"` (case-insensitive) runs the script with PowerShell 7; anything else selects the default: Bash on Linux and macOS, Windows PowerShell (`powershell.exe`) on Windows. A JSON `true`/`false` is accepted but neither selects `pwsh` |
 | `get_installation` | bool | `true` asks for the installation description instead (below); when `commands` is also present, the command wins |
+| `cancel` | string | the `post_id` of a command to stop (below). A message with `cancel` is a cancel request and nothing else: `commands` and `get_installation` beside it are ignored |
 | `type`, `content` | string | accepted and ignored |
 
 The types are strict: a body that does not parse into these types
@@ -258,6 +259,46 @@ installation's paths and, under `tags`, the step 2 body:
 }
 ```
 
+#### Cancelling a command
+
+`{"post_id": "my-cancel-7", "cancel": "my-run-42"}` stops the command
+whose `post_id` is `my-run-42` (sc-132990). The agent acts on it the
+moment it arrives, never behind the commands in its worker queue, so it
+works when every worker is busy:
+
+| The command named is | What happens | It posts back |
+|---|---|---|
+| running | its whole process tree is killed, the same kill the per-command timeout uses (a process group on Linux and macOS, the job object on Windows) | `{"error": "command cancelled", "output": "<what it wrote so far>", "cancelled": true}`, with stderr after `command cancelled: ` and the truncation fields when they apply. One that exits on its own as the cancel lands posts its own result instead |
+| received and waiting for a worker, or held for a pending update | it never runs; a redelivery is acknowledged and not run | `{"error": "command cancelled before it started", "output": "", "cancelled": true}` at once |
+| anything else: finished, posting its result, never received, already cancelled, or left started by an agent that stopped (the restart reports that one as `interrupted`) | nothing | nothing more |
+
+The request's own `post_id` gets what it found:
+
+```json
+{"error": "", "output": "cancelled the running command my-run-42; it posts back its own result", "cancel_target": "my-run-42", "cancel_outcome": "running"}
+```
+
+`cancel_outcome` is `running`, `queued` or `not_found`. Only `not_found`
+carries an `error` (`not found: no running or queued command has post_id
+my-run-42`): the workflow's signal that the cancel came too late, or
+before the command arrived. Without a `post_id` the request is acted on
+and nothing is posted for it. Give it a `post_id` of its own, not the
+command's: the journal keys both by `post_id`, so a cancel reusing the
+command's is acknowledged as a redelivery and ignored.
+
+The request is not queued or replayed, but it is recorded once acted on,
+so a redelivery is acknowledged without acting on it twice. A command
+cancelled while it waited stays in the journal, marked cancelled, until
+its result is posted, so an agent that stops first posts it on the next
+start rather than running it. A command the agent had to accept without
+the journal (the journal was failing, see "Message Delivery Guarantee")
+can be cancelled once it runs, not while it waits. Cancelled commands are
+counted in the twin's `health.commands.cancelled_total` and
+`--diagnostic`'s Fleet Health, not as completed. Proven end to end by
+`hermetic-fleet-health`: a five-minute command is cancelled mid-run, its
+result arrives `cancelled` with the kept output, the twin's in-flight
+list clears, and a second cancel for it answers `not_found`.
+
 ### 6. The result postback
 
 | | |
@@ -278,6 +319,8 @@ installation's paths and, under `tags`, the step 2 body:
 | `timed_out` | when `true` | killed at `command_timeout_seconds` |
 | `truncated`, `output_bytes_produced`, `output_bytes_kept` | when truncated | output past `max_output_bytes` was discarded |
 | `interrupted` | when `true` | the agent stopped mid-command and reports it rather than re-running it |
+| `cancelled` | when `true` | a cancel request stopped it, running or before it started (see "Cancelling a command") |
+| `cancel_target`, `cancel_outcome` | on a cancel request's own result | the `post_id` it named and what it found |
 
 How your engine's answer is read (`attemptPostback`):
 
@@ -1748,7 +1791,7 @@ reports a `health` object, assembled from the counters it already keeps:
   "journal":  { "pending": 0, "degraded": false, "expired_total": 0, "interrupted_total": 0 },
   "spool":    { "entries": 0, "dropped_expired": 0, "dropped_capacity": 0, "dropped_attempts": 0, "dropped_corrupt": 0 },
   "plugins":  [ { "name": "teams", "restarts": 0, "notify_failures": 0, "notify_timeouts": 0 } ],
-  "commands": { "executing": 0, "completed_total": 12, "timed_out_total": 0, "failed_total": 0 },
+  "commands": { "executing": 0, "completed_total": 12, "timed_out_total": 0, "failed_total": 0, "cancelled_total": 0 },
   "process":  { "rss_bytes": 31457280, "cpu_seconds": 41.27, "goroutines": 38, "threads": 14, "open_files": 19 },
   "update":   { "available": true, "version": "v1.11.0", "window": "22:00-04:00",
                 "window_opens_at": "2026-11-20T22:00:00+08:00", "checked_at": "2026-11-20T06:12:09Z" }
@@ -1768,10 +1811,12 @@ the supervision counters per configured plugin, `commands.completed_total`
 counts commands that ran to their own end whatever their exit code,
 `commands.timed_out_total` those killed at the per-command deadline,
 `commands.failed_total` those that could not be run at all (the script could
-not be written or verified, the shell could not be started), and
+not be written or verified, the shell could not be started),
+`commands.cancelled_total` those a cancel request stopped, running or before
+they started (sc-132990, see "Cancelling a command"), and
 `last_connection_error` is the reason the last connection was lost (empty when
 none since start). A command cut short by the service stopping is counted by
-none of the three: the journal replay reports it to the engine as
+none of the four: the journal replay reports it to the engine as
 `interrupted`, and counting it as completed here would have the twin
 contradict that (sc-130762).
 
@@ -1847,7 +1892,8 @@ is true while the journal is full and false again after it recovers, and
 the abandonment. `hermetic-fleet-health` (sc-131253) asserts the command
 counters - two quick commands make `commands.completed_total` 2, a command
 killed by a timeout lowered through the twin makes `commands.timed_out_total`
-1 and leaves `completed_total` at 2 - that `journal.interrupted_total` is 1
+1 and leaves `completed_total` at 2, a command cancelled mid-run makes
+`commands.cancelled_total` 1 (sc-132990) - that `journal.interrupted_total` is 1
 after the service was restarted under a running command, that
 `health.process.rss_bytes` is at least 4 MiB on every platform (sc-132992), and
 that `--diagnostic`'s Fleet Health section, run with its menu piped in, shows

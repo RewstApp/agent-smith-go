@@ -62,7 +62,9 @@ func (svc *serviceContext) healthSnapshot(
 		h.Commands.CompletedTotal = stats.Completed
 		h.Commands.TimedOutTotal = stats.TimedOut
 		h.Commands.FailedTotal = stats.Failed
+		h.Commands.CancelledTotal = stats.Cancelled
 	}
+	h.Commands.CancelledTotal += svc.cancelledQueued.Load()
 	if notifier != nil {
 		for _, p := range notifier.PluginStats() {
 			h.Plugins = append(h.Plugins, mqtt.PluginHealth{

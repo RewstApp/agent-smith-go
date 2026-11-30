@@ -1459,6 +1459,123 @@ jobs:
           MIN: "4194304"
           TIMEOUT_SECONDS: "60"
 
+      # Command cancellation (sc-132990): a five-minute command is cancelled
+      # by a C2D cancel request while it runs. Its process tree is killed, it
+      # posts back cancelled with the output it had kept and the truncation
+      # signal, the request posts back what it found, the heartbeat's list
+      # clears and the twin counts it. A second cancel for the same post id,
+      # now finished, answers not_found. The completed_total of 2 asserted
+      # further down also proves the cancel was not counted as a completion.
+      - name: Enqueue a five-minute command to cancel
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          SCENARIO: progress
+          COUNT: 1
+          POST_ID_PREFIX: cancel
+
+      - name: Assert the heartbeat names the command to cancel
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          PROPERTY: commands.in_flight[0].post_id
+          EXPECTED: "cancel-1"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Send a cancel request for the running command
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-send-cancel
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          TARGET: cancel-1
+          POST_ID: cancel-request-1
+
+      - name: Assert the command posted back cancelled with the output it had kept
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-postback-body
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          POST_ID: cancel-1
+          FIELDS: |-
+            cancelled=True
+            truncated=True
+            output_bytes_kept=1048576
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the cancel request posted back the running outcome
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-postback-body
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          POST_ID: cancel-request-1
+          FIELDS: |-
+            cancel_outcome=running
+            cancel_target=cancel-1
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the heartbeat no longer lists the cancelled command
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          PROPERTY: commands.in_flight.Count
+          EXPECTED: "0"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the twin counts the cancelled command
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          PROPERTY: health.commands.cancelled_total
+          EXPECTED: "1"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Send a cancel request for the command that has finished
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-send-cancel
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          TARGET: cancel-1
+          POST_ID: cancel-request-2
+
+      - name: Assert the late cancel request posted back not_found
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-postback-body
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          POST_ID: cancel-request-2
+          FIELDS: |-
+            cancel_outcome=not_found
+            cancel_target=cancel-1
+          TIMEOUT_SECONDS: "60"
+
       - name: Lower the command timeout to 3 s through the twin
         timeout-minutes: 5
         uses: ./.github/actions/it-script
@@ -1530,6 +1647,7 @@ jobs:
             Fleet Health
             interrupted_total=1
             completed_total=2 timed_out_total=1
+            cancelled_total=1
             in flight: none at the last report
             process: rss_bytes=
 

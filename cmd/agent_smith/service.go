@@ -891,6 +891,11 @@ func (svc *serviceContext) runCycle(
 	// enqueueMessage applies back-pressure instead of dropping; see its doc for
 	// the delivery guarantee and the single (loudly surfaced) teardown drop path.
 	token = client.Subscribe(topic, qos, func(client mqtt.Client, msg mqtt.Message) {
+		// A cancel request is acted on here, never queued behind the
+		// commands it may be meant to stop (sc-132990).
+		if svc.receiveCancel(ctx, msg, device, logger, notifier) {
+			return
+		}
 		svc.receiveMessage(msg, queue, resolvedQueueSize, logger, notifier)
 	})
 
@@ -1265,6 +1270,12 @@ func (svc *serviceContext) parkIfUpdatePending(item inboundMessage, logger hclog
 	if item.Key == "" || !svc.commandsHeld() {
 		return false
 	}
+	// A command a cancel reached is not parked: the worker skips it, and the
+	// cancel keeps owning its entry until the cancelled result is posted
+	// (sc-132990).
+	if svc.commands.wasCancelled(postIDOf(item.Payload)) {
+		return false
+	}
 	svc.owned.Delete(item.Key)
 	logger.Info(
 		"Holding queued command for the pending update; it runs after the restart",
@@ -1278,7 +1289,9 @@ func (svc *serviceContext) parkIfUpdatePending(item inboundMessage, logger hclog
 // knows not to run the command a second time, and completed once the result
 // has settled - delivered, spooled, or terminally dropped. An outcome that did
 // not settle (the cycle was cancelled mid-way) leaves the entry as it is, and
-// the next cycle's replay reports it as interrupted.
+// the next cycle's replay reports it as interrupted. A command a cancel
+// request reached while it waited is skipped before any of that
+// (sc-132990): the cancel posts its result and completes its entry.
 func (svc *serviceContext) processInbound(
 	item inboundMessage,
 	ctx context.Context,
@@ -1286,6 +1299,13 @@ func (svc *serviceContext) processInbound(
 	logger hclog.Logger,
 	notifier plugins.NotifierWrapper,
 ) {
+	run, ok := svc.commands.begin(ctx, postIDOf(item.Payload))
+	if !ok {
+		svc.skipCancelled(item, logger)
+		return
+	}
+	defer run.end()
+
 	journaled := item.Key != "" && svc.journal != nil
 	if journaled {
 		if err := svc.journal.markStarted(item.Key); err != nil {
@@ -1297,7 +1317,7 @@ func (svc *serviceContext) processInbound(
 		}
 	}
 
-	settled := svc.processMessage(item.Payload, ctx, device, logger, notifier)
+	settled := svc.runMessage(item.Payload, ctx, run, device, logger, notifier)
 
 	if journaled && settled {
 		if err := svc.journal.complete(item.Key); err != nil {
@@ -1320,6 +1340,26 @@ func (svc *serviceContext) processMessage(
 	logger hclog.Logger,
 	notifier plugins.NotifierWrapper,
 ) bool {
+	run, ok := svc.commands.begin(ctx, postIDOf(payload))
+	if !ok {
+		return true
+	}
+	defer run.end()
+	return svc.runMessage(payload, ctx, run, device, logger, notifier)
+}
+
+// runMessage is processMessage for a command already registered with
+// svc.commands: it executes under run's context, which a cancel request
+// cancels (sc-132990), and posts back under ctx, which only the service stop
+// cancels - a cancelled command's result is still delivered.
+func (svc *serviceContext) runMessage(
+	payload []byte,
+	ctx context.Context,
+	run *runningCommand,
+	device agent.Device,
+	logger hclog.Logger,
+	notifier plugins.NotifierWrapper,
+) bool {
 	var message interpreter.Message
 	err := message.Parse(payload)
 	if err != nil {
@@ -1335,12 +1375,15 @@ func (svc *serviceContext) processMessage(
 	// Execute the message
 	resultBytes := message.Execute(
 		svc.Executor,
-		ctx,
+		run.ctx,
 		device,
 		logger,
 		svc.Sys,
 		svc.Domain,
 	)
+	// From here a cancel request finds nothing to kill: the result is on its
+	// way.
+	run.end()
 	// The command's heartbeat entry disappeared when Execute returned; wake
 	// the twin reporter now rather than after the postback and its retries,
 	// which can take a minute and a half against an unreachable engine.
@@ -1430,10 +1473,22 @@ func (svc *serviceContext) replayJournal(
 		}
 	}
 
-	executed, interrupted := 0, 0
+	executed, interrupted, cancelled := 0, 0, 0
 	for _, e := range fresh {
 		if ctx.Err() != nil {
 			break
+		}
+		if !e.CancelledAt.IsZero() {
+			// A cancel request reached it before it started and the process
+			// stopped before the cancelled result was posted (sc-132990).
+			logger.Info(
+				"Reporting a command cancelled before it started",
+				"key", e.Key,
+				"cancelled_at", e.CancelledAt,
+			)
+			svc.reportCancelled(ctx, e.Key, postIDOf(e.Payload), device, logger, notifier)
+			cancelled++
+			continue
 		}
 		if !e.StartedAt.IsZero() {
 			svc.reportInterrupted(ctx, e, device, logger, notifier)
@@ -1459,6 +1514,7 @@ func (svc *serviceContext) replayJournal(
 		"Command journal replayed",
 		"executed", executed,
 		"reported_interrupted", interrupted,
+		"reported_cancelled", cancelled,
 		"expired", len(expired),
 	)
 }

@@ -161,6 +161,12 @@ type serviceContext struct {
 	// (sc-132991); buffered, never blocks the settings path. nil before the
 	// service starts.
 	healthRetime chan struct{}
+	// commands is how a cancel request reaches a command: the running ones
+	// by post id, and those cancelled before they started (sc-132990).
+	// cancelledQueued counts the latter, for the health object's
+	// cancelled_total beside the executor's count of the running ones.
+	commands        commandControl
+	cancelledQueued atomic.Int64
 }
 
 // newServiceFlagSet builds the flag set for service mode, binding flags to the

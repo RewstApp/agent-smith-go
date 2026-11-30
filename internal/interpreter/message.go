@@ -20,6 +20,12 @@ type Message struct {
 	GetInstallation     bool        `json:"get_installation"`
 	Type                string      `json:"type"`
 	Content             string      `json:"content"`
+	// Cancel, when set, makes the message a cancel request for the command
+	// whose post_id it names (sc-132990) and nothing else: the service acts on
+	// it as it arrives, never through the worker queue, and any commands or
+	// get_installation beside it are ignored. PostId is then the cancel's own,
+	// the one its outcome is posted back to.
+	Cancel string `json:"cancel"`
 }
 
 func (msg *Message) Parse(data []byte) error {
