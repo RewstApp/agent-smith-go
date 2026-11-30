@@ -37,6 +37,11 @@ type result struct {
 	// possibly non-idempotent script a second time after a partial first run.
 	// The receiving workflow decides whether to re-issue. Omitted otherwise.
 	Interrupted bool `json:"interrupted,omitempty"`
+	// Cancelled is set when a cancel request stopped the command (sc-132990):
+	// killed while it ran, with whatever it had written by then as the output,
+	// or never started because it was cancelled while it waited. Omitted
+	// otherwise.
+	Cancelled bool `json:"cancelled,omitempty"`
 }
 
 // outputTruncation reports whether a command's captured output was cut short by

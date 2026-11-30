@@ -54,12 +54,13 @@ type baseExecutor struct {
 	BuildExecuteCommandArgs  BuildExecuteCommandArgsFunc
 	BuildExecuteFileArgs     BuildExecuteFileArgsFunc
 	FS                       utils.FileSystem
-	// completed, timedOut and failed count outcomes for ExecutionStats
-	// (sc-129687); inFlight tracks the commands being run, for
-	// ProgressReporter (sc-129689).
+	// completed, timedOut, failed and cancelled count outcomes for
+	// ExecutionStats (sc-129687, sc-132990); inFlight tracks the commands
+	// being run, for ProgressReporter (sc-129689).
 	completed atomic.Int64
 	failed    atomic.Int64
 	timedOut  atomic.Int64
+	cancelled atomic.Int64
 	inFlight  inFlightSet
 
 	// Diagnostic values (shell version and the service account reported by
@@ -309,14 +310,21 @@ func (e *baseExecutor) Execute(
 
 	// Classify the outcome once, here, where the result is chosen: a command
 	// that ran to its own end counts as completed whatever its exit code; one
-	// killed at the per-command deadline as timed out; one that never started
-	// (the shell is missing, the script could not be written) as failed; and
-	// one cut short by the service stopping or the cycle ending counts as
-	// nothing - the journal replay reports it to the engine as interrupted, so
-	// counting it here would make the twin say it completed.
+	// a cancel request killed as cancelled (sc-132990: the caller cancelled
+	// ctx with ErrCommandCancelled, so it is told apart from a stop by the
+	// cause); one killed at the per-command deadline as timed out; one that
+	// never started (the shell is missing, the script could not be written)
+	// as failed; and one cut short by the service stopping counts as nothing
+	// - the journal replay reports it to the engine as interrupted, so
+	// counting it here would make the twin say it completed. A cancel that
+	// lands as the command exits on its own leaves err nil: completed, and
+	// its real result is what posts back.
+	cancelled := errors.Is(context.Cause(ctx), ErrCommandCancelled)
 	switch {
 	case err == nil:
 		e.completed.Add(1)
+	case cancelled:
+		e.cancelled.Add(1)
 	case errors.Is(execCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil:
 		e.timedOut.Add(1)
 	case ctx.Err() != nil:
@@ -325,6 +333,22 @@ func (e *baseExecutor) Execute(
 		e.failed.Add(1)
 	default:
 		e.completed.Add(1)
+	}
+
+	if err != nil && cancelled {
+		logger.Warn("Command cancelled", "message_id", message.PostId)
+		logger.Debug(
+			"Command cancelled with outputs",
+			"error",
+			stderrBuf.String(),
+			"info",
+			stdoutBuf.String(),
+		)
+		errMsg := ErrCommandCancelled.Error()
+		if stderrBuf.Len() > 0 {
+			errMsg = fmt.Sprintf("%s: %s", errMsg, stderrBuf.String())
+		}
+		return cancelledResultBytes(logger, errMsg, stdoutBuf.String(), trunc)
 	}
 
 	if err != nil {
@@ -401,6 +425,7 @@ func (e *baseExecutor) ExecutionStats() ExecutionStats {
 		Completed: e.completed.Load(),
 		TimedOut:  e.timedOut.Load(),
 		Failed:    e.failed.Load(),
+		Cancelled: e.cancelled.Load(),
 	}
 }
 

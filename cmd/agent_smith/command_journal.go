@@ -76,12 +76,17 @@ var errJournalFull = errors.New("command journal is full")
 // journalEntry is the on-disk record of one received command. Payload is the
 // raw MQTT message so a replay processes exactly what the broker delivered.
 // StartedAt is zero until a worker begins executing the command; a non-zero
-// StartedAt found on replay means the process died mid-execution.
+// StartedAt found on replay means the process died mid-execution. CancelledAt
+// is set when a cancel request reached the command before it started
+// (sc-132990): it is never executed, and the entry stays until its cancelled
+// result has been posted back, so a process that dies first leaves the replay
+// to post it.
 type journalEntry struct {
-	Key        string    `json:"key"`
-	Payload    []byte    `json:"payload"`
-	ReceivedAt time.Time `json:"received_at"`
-	StartedAt  time.Time `json:"started_at,omitempty"`
+	Key         string    `json:"key"`
+	Payload     []byte    `json:"payload"`
+	ReceivedAt  time.Time `json:"received_at"`
+	StartedAt   time.Time `json:"started_at,omitempty"`
+	CancelledAt time.Time `json:"cancelled_at,omitempty"`
 }
 
 // journalTombstone marks a completed command so a redelivery of the same
@@ -173,10 +178,16 @@ func (j *commandJournal) observeClock() {
 func journalKey(payload []byte) string {
 	var msg interpreter.Message
 	if err := msg.Parse(payload); err == nil && msg.PostId != "" {
-		return "post:" + msg.PostId
+		return postJournalKey(msg.PostId)
 	}
 	sum := sha256.Sum256(payload)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// postJournalKey is the journal key of the command with this post id; a
+// cancel request names its target by post id (sc-132990).
+func postJournalKey(postID string) string {
+	return "post:" + postID
 }
 
 func (j *commandJournal) base(key string) string {
@@ -239,12 +250,61 @@ func (j *commandJournal) markStarted(key string) error {
 	return j.writeLocked(j.pendingPath(key), entry)
 }
 
+// cancelQueued marks the pending entry under key as cancelled if it has not
+// started, and reports whether it did (sc-132990). An entry that started -
+// running here, or left by a process that died running it - one already
+// cancelled, and a key that is not pending are left as they are.
+func (j *commandJournal) cancelQueued(key string) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	path := j.pendingPath(key)
+	if !fileExists(path) {
+		return false, nil
+	}
+	entry, err := j.readLocked(path)
+	if err != nil {
+		return false, err
+	}
+	if !entry.StartedAt.IsZero() || !entry.CancelledAt.IsZero() {
+		return false, nil
+	}
+	j.observeClock()
+	entry.CancelledAt = j.now()
+	if err := j.writeLocked(path, entry); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// seen reports whether key is pending or completed - a redelivery - without
+// recording anything. A cancel request is checked with it before it is acted
+// on, and completed after (sc-132990).
+func (j *commandJournal) seen(key string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.pruneLocked()
+	return fileExists(j.pendingPath(key)) || fileExists(j.donePath(key))
+}
+
+// isPending reports whether key still has a pending entry.
+func (j *commandJournal) isPending(key string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return fileExists(j.pendingPath(key))
+}
+
 // complete removes the pending entry and leaves a tombstone so a late
 // redelivery is recognised.
 func (j *commandJournal) complete(key string) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
+	// A cancel request is recorded here without a put before it, possibly
+	// before anything else was journaled (sc-132990).
+	if err := os.MkdirAll(j.dir, utils.DefaultDirMod); err != nil {
+		return fmt.Errorf("create journal dir: %w", err)
+	}
 	j.observeClock()
 	tombstone := journalTombstone{Key: key, CompletedAt: j.now()}
 	if err := j.writeLocked(j.donePath(key), tombstone); err != nil {

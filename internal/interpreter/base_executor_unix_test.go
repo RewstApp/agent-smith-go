@@ -603,3 +603,110 @@ func TestBaseExecutor_ExecutionStats_ClassifiesEveryOutcome(t *testing.T) {
 		t.Errorf("missing shell: stats %+v, want failed=1 only", got)
 	}
 }
+
+// TestBaseExecutor_CancelRequest_KillsTheTreeAndPostsCancelled pins the
+// executor's side of a cancel request (sc-132990): the caller cancels the
+// command's context with ErrCommandCancelled, the same group kill a timeout
+// uses tears down the shell and its child, and the result carries cancelled
+// with the output written so far and the truncation signal - not timed_out,
+// and not the nothing a service stop leaves behind.
+func TestBaseExecutor_CancelRequest_KillsTheTreeAndPostsCancelled(t *testing.T) {
+	executor := newBashExecutor()
+	logger := hclog.NewNullLogger()
+	timeout := 600
+	maxOutput := 1024
+	device := agent.Device{
+		RewstOrgId:            "test-org-unix-cancel",
+		CommandTimeoutSeconds: &timeout,
+		MaxOutputBytes:        &maxOutput,
+	}
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	// 2 KiB of stdout against a 1 KiB ceiling, then a child and a hang.
+	script := "printf 'y%.0s' $(seq 1 2048); sleep 120 & printf %s $! > '" + pidFile +
+		"'; sleep 120"
+	msg := Message{PostId: "test:unix-cancel", Commands: encodeCommand(script)}
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	done := make(chan []byte, 1)
+	go func() {
+		done <- executor.Execute(ctx, &msg, device, logger, nil, nil)
+	}()
+
+	pid := waitForChildPid(t, pidFile)
+	if !processExists(pid) {
+		t.Fatalf("child process %d was not running before the cancel", pid)
+	}
+	cancel(ErrCommandCancelled)
+
+	var resultJSON []byte
+	select {
+	case resultJSON = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Execute did not return; the cancel did not kill the command")
+	}
+
+	var r result
+	if err := json.Unmarshal(resultJSON, &r); err != nil {
+		t.Fatalf("unmarshal %s: %v", resultJSON, err)
+	}
+	if !r.Cancelled || r.TimedOut || r.Interrupted {
+		t.Errorf("want cancelled only, got %s", resultJSON)
+	}
+	if r.Error != "command cancelled" {
+		t.Errorf("error %q, want %q", r.Error, "command cancelled")
+	}
+	if r.Output != strings.Repeat("y", 1024) {
+		t.Errorf("output %d bytes, want the 1024 kept before the cancel", len(r.Output))
+	}
+	if !r.Truncated || r.OutputBytesProduced != 2048 || r.OutputBytesKept != 1024 {
+		t.Errorf("want the truncation signal 2048/1024, got %s", resultJSON)
+	}
+	if got := executor.ExecutionStats(); got != (ExecutionStats{Cancelled: 1}) {
+		t.Errorf("stats %+v, want cancelled=1 only", got)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for processExists(pid) && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond) // sleep-ok: poll interval
+	}
+	if processExists(pid) {
+		t.Errorf("child process %d survived the cancel", pid)
+	}
+}
+
+// A cancel that lands before the shell starts still posts back cancelled, and
+// one that lands after the command finished leaves its own result.
+func TestBaseExecutor_CancelRequest_BeforeStartAndAfterExit(t *testing.T) {
+	executor := newBashExecutor()
+	logger := hclog.NewNullLogger()
+	device := agent.Device{RewstOrgId: "test-org-unix-cancel-edges"}
+
+	early, cancelEarly := context.WithCancelCause(context.Background())
+	cancelEarly(ErrCommandCancelled)
+	msg := Message{PostId: "test:early", Commands: encodeCommand("echo never")}
+	var r result
+	earlyJSON := executor.Execute(early, &msg, device, logger, nil, nil)
+	if err := json.Unmarshal(earlyJSON, &r); err != nil {
+		t.Fatal(err)
+	}
+	if !r.Cancelled || r.Output != "" {
+		t.Errorf("cancelled before start: %+v", r)
+	}
+
+	late, cancelLate := context.WithCancelCause(context.Background())
+	msg = Message{PostId: "test:late", Commands: encodeCommand("echo done")}
+	resultJSON := executor.Execute(late, &msg, device, logger, nil, nil)
+	cancelLate(ErrCommandCancelled)
+	r = result{}
+	if err := json.Unmarshal(resultJSON, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.Cancelled || r.Output != "done\n" {
+		t.Errorf("finished before the cancel: %s", resultJSON)
+	}
+	if got := executor.ExecutionStats(); got != (ExecutionStats{Completed: 1, Cancelled: 1}) {
+		t.Errorf("stats %+v, want completed=1 cancelled=1", got)
+	}
+}

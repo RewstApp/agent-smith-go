@@ -31,10 +31,12 @@ type ExecutionStats struct {
 	// counts those that could not be run at all (the script could not be
 	// written or verified, the shell could not be started). A command cut
 	// short by the service stopping is counted by none of them: the journal
-	// replay reports it as interrupted.
+	// replay reports it as interrupted. Cancelled counts those a cancel
+	// request killed while they ran (sc-132990).
 	Completed int64
 	TimedOut  int64
 	Failed    int64
+	Cancelled int64
 }
 
 // StatsReporter is implemented by executors that count their outcomes. The
@@ -53,6 +55,7 @@ func executionStatsOf(executors ...Executor) ExecutionStats {
 			total.Completed += s.Completed
 			total.TimedOut += s.TimedOut
 			total.Failed += s.Failed
+			total.Cancelled += s.Cancelled
 		}
 	}
 	return total

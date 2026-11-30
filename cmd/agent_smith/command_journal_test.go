@@ -272,3 +272,49 @@ func keysOf(es []journalEntry) []string {
 	}
 	return out
 }
+
+// cancelQueued marks only an entry that is pending and has not started, once
+// (sc-132990); seen reports pending and completed keys without writing.
+func TestJournal_CancelQueuedMarksOnlyAWaitingEntryOnce(t *testing.T) {
+	j, _ := newTestJournal(t)
+	if marked, err := j.cancelQueued("post:none"); marked || err != nil {
+		t.Errorf("a key never put: marked=%v err=%v", marked, err)
+	}
+	if j.seen("post:none") {
+		t.Error("seen reported a key never put")
+	}
+
+	if _, err := j.put("post:waiting", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if !j.seen("post:waiting") {
+		t.Error("seen missed a pending key")
+	}
+	if marked, err := j.cancelQueued("post:waiting"); !marked || err != nil {
+		t.Fatalf("a waiting entry: marked=%v err=%v", marked, err)
+	}
+	if marked, _ := j.cancelQueued("post:waiting"); marked {
+		t.Error("an entry was cancelled twice")
+	}
+	fresh, _, err := j.pending()
+	if err != nil || len(fresh) != 1 || fresh[0].CancelledAt.IsZero() {
+		t.Errorf("pending after cancel: %+v %v", fresh, err)
+	}
+
+	if _, err := j.put("post:started", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.markStarted("post:started"); err != nil {
+		t.Fatal(err)
+	}
+	if marked, _ := j.cancelQueued("post:started"); marked {
+		t.Error("a started entry was marked cancelled")
+	}
+
+	if err := j.complete("post:done"); err != nil {
+		t.Fatal(err)
+	}
+	if !j.seen("post:done") || j.isPending("post:done") {
+		t.Error("a completed key is seen and not pending")
+	}
+}

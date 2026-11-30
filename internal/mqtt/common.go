@@ -249,6 +249,9 @@ type CommandHealth struct {
 	// service stop is counted by none of these - the journal replay reports
 	// it as interrupted.
 	FailedTotal int64 `json:"failed_total"`
+	// CancelledTotal counts commands a cancel request stopped (sc-132990):
+	// killed while they ran, or reached while they waited and never run.
+	CancelledTotal int64 `json:"cancelled_total"`
 }
 
 // Same reports whether two health objects describe the same state once the

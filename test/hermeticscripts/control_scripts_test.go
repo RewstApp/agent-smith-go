@@ -838,3 +838,57 @@ func fakeAgentWrapper(t *testing.T, script string) string {
 	}
 	return wrapper
 }
+
+// The sc-132990 helpers: hermetic-send-cancel owes the device a raw cancel
+// payload, hermetic-assert-postback-body reads fields of one recorded result.
+func TestSendCancel_EnqueuesTheRawCancelPayload(t *testing.T) {
+	s := newControlStub(t, nil)
+	code, out := run(t, "hermetic-send-cancel.ps1",
+		"ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-9", "TARGET=cancel-1", "POST_ID=cancel-request-1")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	s.mu.Lock()
+	enqueued := append([]map[string]any(nil), s.enqueued...)
+	s.mu.Unlock()
+	if len(enqueued) != 1 || enqueued[0]["device_id"] != "dev-9" {
+		t.Fatalf("enqueued %v", enqueued)
+	}
+	payload, _ := enqueued[0]["payload"].(map[string]any)
+	if payload["cancel"] != "cancel-1" || payload["post_id"] != "cancel-request-1" {
+		t.Errorf("payload %v, want the cancel and its own post_id", enqueued[0]["payload"])
+	}
+	if _, ok := enqueued[0]["commands"]; ok {
+		t.Error("a cancel request carried commands")
+	}
+
+	code, _ = run(t, "hermetic-send-cancel.ps1", "ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-9")
+	if code == 0 {
+		t.Error("a cancel without TARGET and POST_ID passed")
+	}
+}
+
+func TestAssertPostbackBody_ChecksEachNamedField(t *testing.T) {
+	s := newControlStub(t, []postback{
+		{PostID: "other", Body: json.RawMessage(`{"cancelled":false}`)},
+		{PostID: "cancel-1", Body: json.RawMessage(
+			`{"error":"command cancelled","output":"xx","cancelled":true,"truncated":true}`)},
+	})
+	code, out := run(t, "hermetic-assert-postback-body.ps1",
+		"ENGINE_URL="+s.srv.URL, "POST_ID=cancel-1",
+		"FIELDS=cancelled=True\ntruncated=True\nerror=command cancelled", "TIMEOUT_SECONDS=5")
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	code, out = run(t, "hermetic-assert-postback-body.ps1",
+		"ENGINE_URL="+s.srv.URL, "POST_ID=cancel-1",
+		"FIELDS=cancelled=True\ncancel_outcome=running", "TIMEOUT_SECONDS=5")
+	if code == 0 || !strings.Contains(out, "cancel_outcome is '', expected 'running'") {
+		t.Errorf("a missing field passed (exit %d):\n%s", code, out)
+	}
+	code, out = run(t, "hermetic-assert-postback-body.ps1",
+		"ENGINE_URL="+s.srv.URL, "POST_ID=never", "FIELDS=cancelled=True", "TIMEOUT_SECONDS=3")
+	if code == 0 || !strings.Contains(out, "no postback arrived for never") {
+		t.Errorf("a post_id with no postback passed (exit %d):\n%s", code, out)
+	}
+}

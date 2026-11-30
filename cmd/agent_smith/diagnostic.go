@@ -1231,11 +1231,14 @@ func printFleetHealth(props *mqtt.ReportedProperties, err error, withOutput bool
 		health.Spool.DroppedAttempts,
 		health.Spool.DroppedCorrupt,
 	)
-	dprintf("    commands: executing=%d completed_total=%d timed_out_total=%d failed_total=%d\n",
+	dprintf(
+		"    commands: executing=%d completed_total=%d timed_out_total=%d failed_total=%d "+
+			"cancelled_total=%d\n",
 		health.Commands.Executing,
 		health.Commands.CompletedTotal,
 		health.Commands.TimedOutTotal,
 		health.Commands.FailedTotal,
+		health.Commands.CancelledTotal,
 	)
 	if p := health.Process; p != nil {
 		// What the agent process costs the endpoint (sc-132992), as of the
