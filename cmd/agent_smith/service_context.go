@@ -114,6 +114,15 @@ type serviceContext struct {
 	// object (sc-132993); nil until the first check answers.
 	updateStatusMu sync.Mutex
 	updateStatus   *agent.UpdateStatus
+	// lastUpdate is the record of the last auto-update (sc-132989), read
+	// from lastUpdateDir at startup; updateUnconfirmed is set while this
+	// process is the release a pending update waits on and has not yet
+	// confirmed it. updatesDir replaces the org's updates directory; tests
+	// only.
+	lastUpdate        atomic.Pointer[agent.LastUpdate]
+	lastUpdateDir     string
+	updateUnconfirmed atomic.Bool
+	updatesDir        string
 	// sampleProcess reads the process's resource usage for the health
 	// object (sc-132992); nil is agent.SampleProcessUsage. Tests only.
 	sampleProcess func(context.Context) (agent.ProcessUsage, error)

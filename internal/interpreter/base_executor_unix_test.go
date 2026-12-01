@@ -622,9 +622,14 @@ func TestBaseExecutor_CancelRequest_KillsTheTreeAndPostsCancelled(t *testing.T) 
 	}
 
 	pidFile := filepath.Join(t.TempDir(), "child.pid")
-	// 2 KiB of stdout against a 1 KiB ceiling, then a child and a hang.
+	// 2 KiB of stdout against a 1 KiB ceiling, then a child and a hang. The
+	// hang is exec'd: a shell left waiting on a foreground sleep can see that
+	// sleep die before its own SIGKILL lands (macOS signals the group one
+	// process at a time) and print "Killed: 9" to stderr, which the result
+	// rightly carries but this test's exact error and byte counts do not
+	// expect. The background child is still in the group the cancel kills.
 	script := "printf 'y%.0s' $(seq 1 2048); sleep 120 & printf %s $! > '" + pidFile +
-		"'; sleep 120"
+		"'; exec sleep 120"
 	msg := Message{PostId: "test:unix-cancel", Commands: encodeCommand(script)}
 
 	ctx, cancel := context.WithCancelCause(context.Background())

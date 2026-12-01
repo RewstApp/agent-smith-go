@@ -197,6 +197,14 @@ const agentLoggerName = "agent_smith"
 // files from. The executor and the updater both derive their paths from the
 // device config's org id, so the sweeps must use the same value; svc.OrgId (from
 // the command line) is only a fallback for a config that omits it.
+// resolvedUpdatesDir is the org's updates directory, or the one a test set.
+func (svc *serviceContext) resolvedUpdatesDir(device agent.Device) string {
+	if svc.updatesDir != "" {
+		return svc.updatesDir
+	}
+	return agent.GetUpdatesDirectory(svc.sweepOrgId(device))
+}
+
 func (svc *serviceContext) sweepOrgId(device agent.Device) string {
 	if device.RewstOrgId != "" {
 		return device.RewstOrgId
@@ -571,6 +579,11 @@ func (svc *serviceContext) Execute(
 	// point at a directory shared with the rest of the system.
 	agent.SweepStaleInstallers(os.TempDir(), agent.DefaultStaleInstallerAge, logger)
 
+	// The record of the last auto-update (sc-132989): reported in the health
+	// object, and confirmed once this process subscribes when it is the
+	// release the update helper is waiting on.
+	svc.loadLastUpdate(svc.resolvedUpdatesDir(device), logger)
+
 	rg := utils.ReconnectTimeoutGenerator{}
 
 	for {
@@ -935,6 +948,10 @@ func (svc *serviceContext) runCycle(
 	logger.Info("Subscribed to messages", "topic", topic, "qos", qos)
 	_ = notifier.Notify("AgentStatus:Online") // Best effort notification
 	svc.connectedAt.Store(time.Now().UnixNano())
+	// The update helper waiting on this release reads the confirmation
+	// (sc-132989); it is written before the first health report so that
+	// report already says how the update ended.
+	svc.confirmUpdate(logger)
 
 	// Now that connectivity is restored, re-attempt any postbacks that were
 	// spooled to disk when the engine was previously unreachable. Run it on a

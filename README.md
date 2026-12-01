@@ -45,6 +45,7 @@ rewst_agent_config.win.exe --org-id YOUR_ORG_ID --config-url CONFIG_URL --config
 - `--mqtt-qos`: MQTT subscription QoS level (`0` = at-most-once, `1` = at-least-once). Defaults to `1` when omitted. Azure IoT Hub does not support QoS 2.
 - `--health-report-interval-seconds`: how often a changed fleet-health object is re-published to the device twin (default `60`; see "Fleet Health in the Device Twin").
 - `--command-heartbeat-seconds`: how often a running command's progress is published to the device twin (default `30`; see "Progress heartbeats for running commands").
+- `--update-verify-seconds`: how long an auto-update waits for the new release to subscribe before it reinstalls the previous one (default `300`; see "Rolling back a failed update").
 - `--proxy-url`: an HTTP proxy every outbound connection goes through, e.g. `http://user:pass@proxy:3128` (default: `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` from the environment; on `--update` an empty value removes a saved one; see "Connecting Through an Outbound Proxy").
 
 Example with optional parameters:
@@ -1794,7 +1795,8 @@ reports a `health` object, assembled from the counters it already keeps:
   "commands": { "executing": 0, "completed_total": 12, "timed_out_total": 0, "failed_total": 0, "cancelled_total": 0 },
   "process":  { "rss_bytes": 31457280, "cpu_seconds": 41.27, "goroutines": 38, "threads": 14, "open_files": 19 },
   "update":   { "available": true, "version": "v1.11.0", "window": "22:00-04:00",
-                "window_opens_at": "2026-11-20T22:00:00+08:00", "checked_at": "2026-11-20T06:12:09Z" }
+                "window_opens_at": "2026-11-20T22:00:00+08:00", "checked_at": "2026-11-20T06:12:09Z" },
+  "last_update": { "from": "v1.10.0", "to": "v1.10.1", "at": "2026-11-18T22:03:41Z", "outcome": "updated" }
 }
 ```
 
@@ -1857,7 +1859,19 @@ check has run and no window is set. A newer release appearing, or the wait
 starting or ending, is a change the reporter publishes; `checked_at` moving
 alone is not, like the other clock fields. See "Auto-Update Maintenance
 Window". `--diagnostic`'s Fleet Health prints it as `update: available=...
-version=... window="..." waiting until ... checked_at=...`.
+version=... window="..." waiting until ... checked_at=...`. `skipped: true`
+marks a release an auto-update to was rolled back from, which is not installed
+again (sc-132989).
+
+`last_update` (sc-132989) is how the last auto-update ended: the versions on
+both sides (`from`, `to`), when it reached its outcome (`at`), and the
+`outcome` itself - `pending` while the update helper waits for the new release
+to subscribe, `updated` once it has, `rolled_back` when the helper reinstalled
+the previous release, `rollback_failed` when it could not - with the `reason`
+for a rollback. It is absent until an auto-update has been recorded on the
+endpoint, and a change to it is a change the reporter publishes. See "Rolling
+back a failed update". `--diagnostic`'s Fleet Health prints it as `last update:
+<from> -> <to> outcome=... at=... reason="..."`.
 
 The object is published after every successful subscribe and then re-checked
 every `health_report_interval_seconds` (default 60; `--health-report-interval-seconds`
@@ -2387,6 +2401,96 @@ opening, after logging that the window opened. The window is minute-granular,
 so the story's "a window that opens in 30 s" became the next whole minute that
 leaves the restart and the 30-second first check room to land before it.
 
+### Rolling back a failed update
+
+The auto-updater verifies what it downloads (digest, size, version gate), and
+the `--update` helper it starts stops the service, swaps the binary atomically
+and starts it again. Until sc-132989 nothing checked that the new agent
+worked. A release that started but crashed on its first connect, panicked on a
+config field or never subscribed left every endpoint that took it offline
+until a fix shipped and the fleet pulled it, and no copy of the previous
+binary was kept to go back to.
+
+The helper the auto-updater starts now does this:
+
+1. **Keeps the binary it replaces.** Before it stops the service it copies the
+   installed executable to `<data directory>/updates/previous/<version>`, under
+   the version that binary was stamped with (read from the Go build
+   information the release build records, `unknown` for a binary without the
+   stamp), and removes any older copy, so the folder holds one agent binary.
+   If the copy cannot be made, the update is aborted before anything is
+   stopped.
+2. **Records the update as pending** in `<data directory>/updates/last_update.json`
+   (`from`, `to`, `at`, `outcome`) and starts the new release as before.
+3. **Waits for the new agent to subscribe**, for up to
+   `update_verify_seconds` (default 300; `--update-verify-seconds` at install
+   or `--update`). The new agent confirms the record (`outcome: updated`) the
+   first time it subscribes, before its first fleet-health report, and that is
+   what the helper waits for. It polls the record and the service manager
+   every second and stops waiting early when the service has stopped three
+   times, or has stayed stopped for 30 seconds (the Windows SCM does not
+   restart a crashed service, and systemd stops after its start limit).
+4. **Rolls back when the wait fails**, or when the new release does not
+   start at all. It stops the service, waits for the process to exit (the
+   same bounded wait the update uses), writes the kept binary back with the
+   same atomic write, records `outcome: rolled_back` with the reason, and
+   starts the service. It logs one Error naming both versions:
+   `Update rolled back: the updated agent failed verification and the previous version was reinstalled: from=v1.11.0 to=v1.12.0 reason="it did not subscribe within 5m0s"`.
+   If a step of the rollback itself fails, the record says `rollback_failed`
+   with the step. If the previous binary could not be written back, the new
+   release is started again rather than leaving no agent running.
+
+The auto-updater then **skips the release it rolled back from**. When its
+next check finds the same tag, it logs
+`Skipping the release: an update to it was rolled back on this endpoint; waiting for a newer one`,
+reports the release in `health.update` with `skipped: true`, and downloads
+nothing. A newer release is installed as usual and replaces the record. A
+record that cannot be read is a Warn and no skip, so a corrupt file cannot
+strand an endpoint on its version.
+
+The outcome is in the device twin as `health.last_update`
+(`{"from", "to", "at", "outcome", "reason"}`; see "Fleet Health in the Device
+Twin") and in `--diagnostic`'s Fleet Health as `last update: v1.11.0 -> v1.12.0
+outcome=rolled_back at=... reason="..."`.
+
+Limits:
+
+- **Only auto-updates are verified.** The helper knows the auto-updater
+  started it because it runs from the agent's own updates directory under the
+  name the download gives it; an older agent passes it nothing that says so.
+  An `--update` run by hand is not verified. Whoever ran it sees its outcome,
+  it may reinstall the version already running, and it is how an agent whose
+  connection is broken for other reasons gets repaired (a new `--proxy-url`,
+  say).
+- **A device that cannot reach the hub at all rolls back too.** The helper
+  cannot tell a release that cannot subscribe from a network that will not
+  let any release subscribe. Such a device stays on its version and skips
+  that release; the next newer release is tried again.
+- **The release being installed must have this feature**, since the helper
+  is the downloaded release. The skip is read by the agent rolled back to, so
+  an agent older than this feature that is rolled back to downloads the same
+  release again at its next check, and is rolled back again.
+- **A helper that dies mid-wait leaves the record pending** (a reboot during
+  the window, say). If the new release subscribes after the restart it
+  confirms the record. If it does not, nothing rolls it back.
+
+**Proven end to end by** `TestUpdateRollback` in `test/e2e`, part of the
+`e2e-go` merge gate on all three platforms. The integration build runs with
+auto-updates on and `--update-verify-seconds 20`, against a release stub that
+serves the release build under the version it was stamped with. The
+integration build downloads it, verifies the digest and starts it as the
+helper. The helper keeps the integration build, installs itself and starts.
+The release build cannot subscribe to this suite's unreachable hub, so when
+the window ends the helper reinstalls the integration build. The test asserts
+the Error line names both versions and the reason, the installed executable
+and the kept copy are the integration build's bytes, the record says
+`rolled_back`, and the integration build's next check logs the skip without
+downloading the release again. The story sketched serving a release that
+exits at once, but the helper is the downloaded binary itself, so a binary
+that cannot run cannot install anything. A release that cannot subscribe fails
+the same check. The unit tests cover a release that keeps stopping, one that
+stays stopped, one that does not start, and every way a rollback can fail.
+
 ### Capped and Jittered Auto-Update Retries
 
 When an update check or download fails, the agent retries on an exponential
@@ -2616,11 +2720,11 @@ A unit test may not synchronise with a goroutine, or assert that nothing happene
 
 #### Bounding the e2e jobs
 
-The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; and the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks and release channels, startup sweeps, the install refused for a configuration without a `device_id`, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
+The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; and the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks, release channels and the rollback of a failed update, startup sweeps, the install refused for a configuration without a `device_id`, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
 
 #### Go e2e scenarios (`test/e2e`)
 
-The scenarios that need nothing but stubs the repository owns - the auto-update retry schedule and its recovery mid-sequence, the schedule's shape (capped, jittered, never immediate), a service stop during a backoff, the tampered- and missing-digest rejections, the release channels (a `beta` agent follows a pre-release and a `stable` one ignores it, sc-129692), the update window (a newer release is waited for until the window opens, sc-132993), the startup script and installer sweeps, the install refused when the config endpoint answers without a `device_id` (sc-126322), and on Windows the update and uninstall that abort on a wedged `StopPending` service and the uninstall that continues past a locked directory - run as a Go test package against the real binary (sc-126321). `test/e2e` sits behind the `e2e` build tag: the config endpoint the agent installs from and the release endpoint its auto-updater polls are `httptest` servers inside the test process (the served configuration points the hub host at the loopback address with nothing listening, so the agent installs, starts and lives in its connect/backoff loop, which is all these scenarios need from it), the binary is installed as a real service and driven as a subprocess, and every wait is a bounded poll on a log-line count, a service state or a file - `sleeplint` applies. Each top-level test installs fresh and uninstalls on cleanup. Until this package the same scenarios were about ninety workflow steps across four jobs - start a fixture, capture a baseline, install, poll the log, assert through a composite action - and could only be run by dispatching the whole workflow; a scenario here runs on a developer machine in about a minute with the assertions CI makes. The `e2e-go` job compiles the package with `go test -c` as the runner user and runs the test binary elevated through the `run-e2e-package` action, one step per platform: on Linux and macOS under `sudo env` with the `E2E_*` variables passed as `NAME=VALUE` arguments (Ubuntu 26.04's sudo-rs ignores `-E`, sc-129246), directly on Windows. The run passes `-e2e.required`, so variables that fail to reach the test binary fail the job instead of skipping every scenario and reporting green - which is exactly what the first gate run did on ubuntu. It gates the merge with the hermetic jobs, since nothing in it reaches the hub or the engine.
+The scenarios that need nothing but stubs the repository owns - the auto-update retry schedule and its recovery mid-sequence, the schedule's shape (capped, jittered, never immediate), a service stop during a backoff, the tampered- and missing-digest rejections, the release channels (a `beta` agent follows a pre-release and a `stable` one ignores it, sc-129692), the update window (a newer release is waited for until the window opens, sc-132993), the rollback of an auto-update to a release that never subscribes and the skip of that release at the next check (sc-132989), the startup script and installer sweeps, the install refused when the config endpoint answers without a `device_id` (sc-126322), and on Windows the update and uninstall that abort on a wedged `StopPending` service and the uninstall that continues past a locked directory - run as a Go test package against the real binary (sc-126321). `test/e2e` sits behind the `e2e` build tag: the config endpoint the agent installs from and the release endpoint its auto-updater polls are `httptest` servers inside the test process (the served configuration points the hub host at the loopback address with nothing listening, so the agent installs, starts and lives in its connect/backoff loop, which is all these scenarios need from it), the binary is installed as a real service and driven as a subprocess, and every wait is a bounded poll on a log-line count, a service state or a file - `sleeplint` applies. Each top-level test installs fresh and uninstalls on cleanup. Until this package the same scenarios were about ninety workflow steps across four jobs - start a fixture, capture a baseline, install, poll the log, assert through a composite action - and could only be run by dispatching the whole workflow; a scenario here runs on a developer machine in about a minute with the assertions CI makes. The `e2e-go` job compiles the package with `go test -c` as the runner user and runs the test binary elevated through the `run-e2e-package` action, one step per platform: on Linux and macOS under `sudo env` with the `E2E_*` variables passed as `NAME=VALUE` arguments (Ubuntu 26.04's sudo-rs ignores `-E`, sc-129246), directly on Windows. The run passes `-e2e.required`, so variables that fail to reach the test binary fail the job instead of skipping every scenario and reporting green - which is exactly what the first gate run did on ubuntu. It gates the merge with the hermetic jobs, since nothing in it reaches the hub or the engine.
 
 To run one scenario locally against built binaries (the integration-test binary from `scripts/build_integration_test.ps1` is required: it is what shortens the update interval and retry schedule to seconds and honours the release-url override file):
 

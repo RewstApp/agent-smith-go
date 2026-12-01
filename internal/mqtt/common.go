@@ -176,6 +176,30 @@ type Health struct {
 	// effect and, while it waits for that window, when it opens. nil until a
 	// check has run and no window is set.
 	Update *UpdateHealth `json:"update,omitempty"`
+	// LastUpdate is how the last auto-update ended (sc-132989): verified,
+	// rolled back to the previous release, or still waiting. nil until an
+	// auto-update has been recorded on this endpoint.
+	LastUpdate *LastUpdateHealth `json:"last_update,omitempty"`
+}
+
+// LastUpdateHealth is the record of the last auto-update: the versions on
+// both sides, when it reached its outcome (RFC 3339) and the outcome -
+// pending, updated, rolled_back or rollback_failed - with the reason for a
+// rollback.
+type LastUpdateHealth struct {
+	From    string `json:"from"`
+	To      string `json:"to"`
+	At      string `json:"at,omitempty"`
+	Outcome string `json:"outcome"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// sameLastUpdate compares two update records.
+func sameLastUpdate(a, b *LastUpdateHealth) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // UpdateHealth is the auto-updater's view for the fleet-health object.
@@ -189,6 +213,10 @@ type UpdateHealth struct {
 	// CheckedAt (RFC 3339) is when the last check answered; absent before
 	// the first. Same sets it aside like the other clock fields.
 	CheckedAt string `json:"checked_at,omitempty"`
+	// Skipped is set when Version is the release the last auto-update to
+	// failed and was rolled back from (sc-132989): it is not installed again
+	// until a newer one appears.
+	Skipped bool `json:"skipped,omitempty"`
 }
 
 // sameUpdate compares two update objects without their check time.
@@ -268,6 +296,7 @@ func (h *Health) Same(other *Health) bool {
 		h.Spool != other.Spool ||
 		h.Commands != other.Commands ||
 		!sameUpdate(h.Update, other.Update) ||
+		!sameLastUpdate(h.LastUpdate, other.LastUpdate) ||
 		len(h.Plugins) != len(other.Plugins) {
 		return false
 	}

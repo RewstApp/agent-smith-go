@@ -1568,6 +1568,14 @@ func TestPrintUpdateHealth(t *testing.T) {
 			`update: available=true version=v1.11.0 window="02:00-04:00" ` +
 				"waiting until 2026-11-21T02:00:00+08:00 checked_at=2026-11-20T10:00:00Z",
 		},
+		{
+			&mqtt.UpdateHealth{
+				Available: true, Version: "v1.12.0", CheckedAt: "2026-11-30T10:00:00Z",
+				Skipped: true,
+			},
+			`update: available=true version=v1.12.0 window="any time" ` +
+				"checked_at=2026-11-30T10:00:00Z skipped (an update to it was rolled back)",
+		},
 	}
 	for _, tc := range cases {
 		sections, _ := captureDiagnostic(t)
@@ -1575,5 +1583,44 @@ func TestPrintUpdateHealth(t *testing.T) {
 		if !strings.Contains(sections.String(), tc.want) {
 			t.Errorf("want %q in:\n%s", tc.want, sections.String())
 		}
+	}
+}
+
+// Fleet Health shows how the last auto-update ended (sc-132989).
+func TestPrintLastUpdate(t *testing.T) {
+	cases := []struct {
+		last *mqtt.LastUpdateHealth
+		want string
+	}{
+		{nil, "last update: none recorded"},
+		{
+			&mqtt.LastUpdateHealth{
+				From: "v1.11.0", To: "v1.12.0", At: "2026-11-30T10:05:00Z", Outcome: "updated",
+			},
+			"last update: v1.11.0 -> v1.12.0 outcome=updated at=2026-11-30T10:05:00Z",
+		},
+		{
+			&mqtt.LastUpdateHealth{
+				From: "v1.11.0", To: "v1.12.0", At: "2026-11-30T10:05:00Z",
+				Outcome: "rolled_back", Reason: "it did not subscribe within 5m0s",
+			},
+			"last update: v1.11.0 -> v1.12.0 outcome=rolled_back at=2026-11-30T10:05:00Z " +
+				`reason="it did not subscribe within 5m0s"`,
+		},
+	}
+	for _, tc := range cases {
+		sections, _ := captureDiagnostic(t)
+		printLastUpdate(tc.last)
+		if !strings.Contains(sections.String(), tc.want) {
+			t.Errorf("want %q in:\n%s", tc.want, sections.String())
+		}
+	}
+	// The Fleet Health section prints it.
+	sections, _ := captureDiagnostic(t)
+	printFleetHealth(&mqtt.ReportedProperties{Health: &mqtt.Health{
+		LastUpdate: &mqtt.LastUpdateHealth{From: "v1", To: "v2", Outcome: "rolled_back"},
+	}}, nil, false)
+	if !strings.Contains(sections.String(), "last update: v1 -> v2 outcome=rolled_back") {
+		t.Errorf("Fleet Health lacks the last update:\n%s", sections.String())
 	}
 }

@@ -82,6 +82,34 @@ func runUpdate(params *updateContext) {
 	}
 	agentExecutablePath := pathsData.AgentExecutablePath
 
+	// An update the auto-updater started is verified and rolled back when the
+	// new release does not subscribe (sc-132989), so the binary it replaces is
+	// kept first, while the service is still running: a copy that cannot be
+	// kept aborts the update before anything is stopped. An update run by
+	// hand is not: whoever ran it sees its outcome, it may reinstall the
+	// version already running, and it is how an agent whose connection is
+	// broken for other reasons gets repaired.
+	var guard *updateGuard
+	updatesDir := params.resolvedUpdatesDir()
+	if self, err := params.FS.Executable(); err == nil &&
+		agent.IsDownloadedInstaller(self, updatesDir) {
+		guard, err = keepPreviousExecutable(logger, params.FS, updatesDir, agentExecutablePath)
+		if err != nil {
+			logger.Error("Failed to keep the installed agent for a rollback", "error", err)
+			logger.Error(
+				"Update aborted; existing installation left untouched",
+				"service", name,
+				"agent_executable", "not modified",
+				"config_file", "not modified",
+			)
+			return
+		}
+		guard.exitWait = params.exitWait
+		if params.guardHook != nil {
+			params.guardHook(guard)
+		}
+	}
+
 	// Stop the service if its running
 	if svc.IsActive() {
 		logger.Info("Stopping service", "service", name)
@@ -240,6 +268,9 @@ func runUpdate(params *updateContext) {
 	if params.Tuning.CommandHeartbeatSeconds != tuningFlagUnset {
 		device.CommandHeartbeatSeconds = tuningPtr(params.Tuning.CommandHeartbeatSeconds)
 	}
+	if params.Tuning.UpdateVerifySeconds != tuningFlagUnset {
+		device.UpdateVerifySeconds = tuningPtr(params.Tuning.UpdateVerifySeconds)
+	}
 
 	// Save the updated configuration file
 	configBytes, err := json.MarshalIndent(device, "", "  ")
@@ -347,9 +378,25 @@ func runUpdate(params *updateContext) {
 	// Starting the service. From here on the start attempt is itself the recovery,
 	// so a failure is reported once rather than retried by the deferred restart.
 	completed = true
+	if guard != nil {
+		guard.window = device.ResolvedUpdateVerifyTimeout()
+		if err := guard.markPending(); err != nil {
+			// The service confirms the pending record; without one it cannot,
+			// and the wait would roll back a release that works.
+			logger.Warn(
+				"Failed to record the pending update; it will not be verified",
+				"error", err,
+			)
+			guard = nil
+		}
+	}
 	logger.Info("Starting service", "service", name)
 	err = svc.Start()
 	if err != nil {
+		if guard != nil {
+			guard.rollback(svc, "it did not start: "+err.Error())
+			return
+		}
 		logger.Error(
 			"Failed to start service; the endpoint is offline",
 			"service", name,
@@ -359,4 +406,10 @@ func runUpdate(params *updateContext) {
 	}
 
 	logger.Info("Service started")
+	if guard == nil {
+		return
+	}
+	if ok, reason := guard.verify(svc); !ok {
+		guard.rollback(svc, reason)
+	}
 }
