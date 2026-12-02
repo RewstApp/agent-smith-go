@@ -164,7 +164,8 @@ func (s *unixSyslog) forward(line string) string {
 	message := syslogMessage(s.source, extractMessage(line))
 	err := s.runner.Run(priorityForLine(line), s.source, message)
 
-	if note := s.health.record("syslog forwarding", err, s.resolveSuppressWindow()); note != "" {
+	change := s.health.record(err, flatSchedule(s.resolveSuppressWindow()))
+	if note := change.flatNote("syslog forwarding"); note != "" {
 		// Formatted the way hclog formats its own entries so it does not break
 		// tooling that parses the log file.
 		return utils.HclogWarnLine(time.Now(), s.source, note)

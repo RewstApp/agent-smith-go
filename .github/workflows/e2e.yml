@@ -1036,7 +1036,12 @@ jobs:
           TIMEOUT_SECONDS: "60"
 
       # ---- sc-132991: the reporter's interval and proxy_url while running ----
-      - name: Set a 2 s health interval through the twin
+      # syslog rides along (sc-139470): forwarding to the system log is
+      # turned on by the twin, so on Windows the event source is registered
+      # for the first time by the running service - where the live smoke saw
+      # RegisterEventSource denied and lost the next minute of lines - and
+      # the quick command below must reach the system log on every platform.
+      - name: Set a 2 s health interval and syslog through the twin
         timeout-minutes: 5
         uses: ./.github/actions/it-script
         with:
@@ -1044,7 +1049,7 @@ jobs:
         env:
           ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
           DEVICE_ID: ${{ steps.setup.outputs.device_id }}
-          DESIRED: '{"health_report_interval_seconds": 2}'
+          DESIRED: '{"health_report_interval_seconds": 2, "syslog": true}'
 
       - name: Assert the twin acknowledges the health interval as applied
         timeout-minutes: 5
@@ -1056,6 +1061,18 @@ jobs:
           DEVICE_ID: ${{ steps.setup.outputs.device_id }}
           PROPERTY: settings_ack.health_report_interval_seconds.value
           EXPECTED: "2"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the twin acknowledges syslog as applied
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          PROPERTY: settings_ack.syslog.status
+          EXPECTED: applied
           TIMEOUT_SECONDS: "60"
 
       - name: Enqueue a quick command
@@ -1081,6 +1098,13 @@ jobs:
           PROPERTY: health.commands.completed_total
           MIN: "1"
           TIMEOUT_SECONDS: "20"
+
+      - name: Assert the quick command's completion reached the system log
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-syslog-contains
+        with:
+          service: ${{ matrix.service }}
+          pattern: Command completed
 
       # The quick command above logs from its worker at Debug at once; this
       # wait used to rely on the 60 s health tick, which the hour-long
@@ -1993,7 +2017,7 @@ jobs:
           binary: ${{ matrix.binary }}
           it_binary: ${{ matrix.it_binary }}
           org_id: ${{ vars.IT_ORG_ID }}
-          run: 'TestAutoUpdate|TestReleaseChannels|TestUpdateWindow|TestUpdateRollback|TestSweeps|TestWedgedService|TestUninstall|TestInstall'
+          run: 'TestAutoUpdate|TestReleaseChannels|TestUpdateWindow|TestUpdateRollback|TestEventLogForwarding|TestSweeps|TestWedgedService|TestUninstall|TestInstall'
           timeout: 22m
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
