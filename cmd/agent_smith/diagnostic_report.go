@@ -26,15 +26,19 @@ import (
 // README's "Scripting the diagnostic" section. A section that cannot run
 // (no configuration, say) reports only the check that says why.
 const (
-	checkConfigLoad         = "config.load"
-	checkServiceStatus      = "service.status"
-	checkCommandExecution   = "command.execution"
-	checkHubConfigured      = "hub.configured"
-	checkHubProxyURL        = "hub.proxy_url"
-	checkHubDirect8883      = "hub.direct_8883"
-	checkHubDirect443       = "hub.direct_443"
-	checkHubProxy443        = "hub.proxy_443"
-	checkHubTransport       = "hub.transport"
+	checkConfigLoad       = "config.load"
+	checkServiceStatus    = "service.status"
+	checkCommandExecution = "command.execution"
+	checkHubConfigured    = "hub.configured"
+	checkHubProxyURL      = "hub.proxy_url"
+	checkHubDirect8883    = "hub.direct_8883"
+	checkHubDirect443     = "hub.direct_443"
+	checkHubProxy443      = "hub.proxy_443"
+	checkHubTransport     = "hub.transport"
+	// checkHubBroker is the one probe of a generic MQTT broker (sc-139471):
+	// the connection mqtt_broker_url names, TLS verified against the system
+	// store plus mqtt_ca_pem, with the client certificate.
+	checkHubBroker          = "hub.broker"
 	checkEngineConfigured   = "engine.configured"
 	checkEngineProxyURL     = "engine.proxy_url"
 	checkEngineDirect       = "engine.direct"

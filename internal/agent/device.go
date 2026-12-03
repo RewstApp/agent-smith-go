@@ -14,19 +14,47 @@ import (
 // sc-129690). A credential field added to Device belongs here and in
 // Redacted; TestSecretConfigKeys_CoverEveryCredentialField refuses a field
 // whose JSON name says credential and is listed in neither.
-var SecretConfigKeys = []string{"shared_access_key", "github_token"}
+var SecretConfigKeys = []string{
+	"shared_access_key",
+	"github_token",
+	"mqtt_password",
+	"mqtt_client_key_pem",
+}
 
 // RedactedValue replaces a credential wherever the agent writes a
 // configuration for a reader.
 const RedactedValue = "***"
 
 type Device struct {
-	DeviceId             string             `json:"device_id"`
-	RewstOrgId           string             `json:"rewst_org_id"`
-	RewstEngineHost      string             `json:"rewst_engine_host"`
-	SharedAccessKey      string             `json:"shared_access_key"`
-	AzureIotHubHost      string             `json:"azure_iot_hub_host"`
-	Broker               string             `json:"broker"`
+	DeviceId        string `json:"device_id"`
+	RewstOrgId      string `json:"rewst_org_id"`
+	RewstEngineHost string `json:"rewst_engine_host"`
+	SharedAccessKey string `json:"shared_access_key"`
+	AzureIotHubHost string `json:"azure_iot_hub_host"`
+	// Broker selects the command gateway: empty or BrokerAzureIotHub for
+	// Azure IoT Hub, BrokerMQTT for any MQTT 3.1.1 broker (sc-139471), which
+	// the Mqtt* fields below configure. See ValidateBroker.
+	Broker string `json:"broker"`
+	// MqttBrokerURL is the generic broker's address: tls://host:8883 or
+	// wss://host:443/path; tcp:// and ws:// only with MqttAllowInsecure.
+	MqttBrokerURL string `json:"mqtt_broker_url,omitempty"`
+	// MqttUsername and MqttPassword are the generic broker's login; with or
+	// instead of them, MqttClientCertPEM and MqttClientKeyPEM authenticate
+	// with a client certificate. The password and the key are credentials
+	// (SecretConfigKeys).
+	MqttUsername      string `json:"mqtt_username,omitempty"`
+	MqttPassword      string `json:"mqtt_password,omitempty"`
+	MqttClientCertPEM string `json:"mqtt_client_cert_pem,omitempty"`
+	MqttClientKeyPEM  string `json:"mqtt_client_key_pem,omitempty"`
+	// MqttCAPEM is a PEM bundle trusted on top of the system store, for a
+	// broker whose certificate a private CA issued.
+	MqttCAPEM string `json:"mqtt_ca_pem,omitempty"`
+	// MqttCommandTopic is the topic commands arrive on; {device_id} is
+	// substituted. Empty selects DefaultMqttCommandTopic.
+	MqttCommandTopic string `json:"mqtt_command_topic,omitempty"`
+	// MqttAllowInsecure permits a tcp:// or ws:// MqttBrokerURL.
+	MqttAllowInsecure bool `json:"mqtt_allow_insecure,omitempty"`
+
 	LoggingLevel         utils.LoggingLevel `json:"logging_level"`
 	UseSyslog            bool               `json:"syslog"`
 	Plugins              []Plugin           `json:"plugins"`
@@ -266,7 +294,7 @@ const (
 
 // Redacted is the device configuration as it may be written to a log: every
 // SecretConfigKeys value that is set replaced by RedactedValue and the proxy
-// URL's credentials masked (utils.RedactURL). The receiver is a copy, so the
+// and generic broker URLs' credentials masked (utils.RedactURL). The receiver is a copy, so the
 // configuration itself keeps its credentials.
 func (d Device) Redacted() Device {
 	if d.SharedAccessKey != "" {
@@ -275,7 +303,15 @@ func (d Device) Redacted() Device {
 	if d.GithubToken != "" {
 		d.GithubToken = RedactedValue
 	}
+	if d.MqttPassword != "" {
+		d.MqttPassword = RedactedValue
+	}
+	if d.MqttClientKeyPEM != "" {
+		d.MqttClientKeyPEM = RedactedValue
+	}
 	d.ProxyURL = utils.RedactURL(d.ProxyURL)
+	// A broker URL may carry user:password@, which paho would log in with.
+	d.MqttBrokerURL = utils.RedactURL(d.MqttBrokerURL)
 	return d
 }
 

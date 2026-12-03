@@ -50,16 +50,28 @@ func TLSBrokerURL(host string) string {
 	return fmt.Sprintf("tls://%s:8883", host)
 }
 
-// Transport names how a broker URL connects, for logs and the diagnostic.
+// Transport names how a broker URL connects, for logs and the diagnostic:
+// the protocol, whether it is encrypted and the port. IoT Hub's two read
+// "MQTT over TLS (8883)" and "MQTT over WebSocket (443)", as they always have.
 func Transport(broker *url.URL) string {
 	if broker == nil {
 		return "unknown"
 	}
+	port := func(def string) string {
+		if p := broker.Port(); p != "" {
+			return p
+		}
+		return def
+	}
 	switch broker.Scheme {
-	case "ws", "wss":
-		return "MQTT over WebSocket (443)"
+	case "wss":
+		return fmt.Sprintf("MQTT over WebSocket (%s)", port("443"))
+	case "ws":
+		return fmt.Sprintf("MQTT over WebSocket, unencrypted (%s)", port("80"))
+	case "tcp", "mqtt":
+		return fmt.Sprintf("MQTT over TCP, unencrypted (%s)", port("1883"))
 	default:
-		return "MQTT over TLS (8883)"
+		return fmt.Sprintf("MQTT over TLS (%s)", port("8883"))
 	}
 }
 

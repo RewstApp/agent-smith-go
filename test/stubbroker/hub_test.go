@@ -723,3 +723,88 @@ func TestFixture_TwinDesiredPropertiesGetPatchAndMerge(t *testing.T) {
 		t.Errorf("desired after removal: %+v", read)
 	}
 }
+
+// Generic MQTT broker mode (sc-139471): the configured login is required -
+// a wrong one is refused with return code 4 and counted - commands arrive on
+// the configured topic, and a password changed through the control surface
+// drops the connection and refuses the old login.
+func TestFixture_GenericModeChecksTheLoginAndUsesItsTopic(t *testing.T) {
+	brokerAddr, engineURL, _, clientTLS, h := startFixture(t)
+	h.genericUser, h.genericPassword, h.genericTopic = "agent", "right-pass", "fleet/{device_id}/cmd"
+	const device = "generic-device"
+
+	login := func(password string) (mqtt.Client, error) {
+		opts := mqtt.NewClientOptions().
+			AddBroker("tls://" + brokerAddr).
+			SetClientID(device).
+			SetUsername("agent").
+			SetPassword(password).
+			SetTLSConfig(clientTLS).
+			SetAutoReconnect(false).
+			SetAutoAckDisabled(true).
+			SetConnectTimeout(5 * time.Second)
+		c := mqtt.NewClient(opts)
+		tok := c.Connect()
+		if !tok.WaitTimeout(5 * time.Second) {
+			return nil, io.ErrNoProgress
+		}
+		return c, tok.Error()
+	}
+
+	if _, err := login("wrong-pass"); err == nil ||
+		!strings.Contains(err.Error(), "bad user name or password") {
+		t.Fatalf("a wrong password: %v, want bad user name or password", err)
+	}
+	// paho, not pinned to a protocol version, retries a refused CONNECT as
+	// MQTT 3.1, so one login is one or two refusals.
+	if snap := h.snapshot(device); snap.AuthRefusals < 1 || snap.Connects != 0 {
+		t.Fatalf("snapshot after the refusal = %+v", snap)
+	}
+
+	client, err := login("right-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan string, 1)
+	sub := client.Subscribe("fleet/"+device+"/cmd", 1, func(_ mqtt.Client, m mqtt.Message) {
+		m.Ack()
+		got <- m.Topic()
+	})
+	if !sub.WaitTimeout(5*time.Second) || sub.Error() != nil {
+		t.Fatalf("subscribe: %v", sub.Error())
+	}
+	h.enqueue(device, json.RawMessage(`{"post_id":"g1"}`))
+	select {
+	case topic := <-got:
+		if topic != "fleet/"+device+"/cmd" {
+			t.Errorf("delivered on %s", topic)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the command never arrived on the generic topic")
+	}
+
+	resp, err := http.Post(engineURL+"/_control/generic-password", "text/plain",
+		strings.NewReader("rotated-pass"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("password control answered %d", resp.StatusCode)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for client.IsConnectionOpen() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond) // sleep-ok: poll interval
+	}
+	if client.IsConnectionOpen() {
+		t.Fatal("the connection survived the password change")
+	}
+	if _, err := login("right-pass"); err == nil {
+		t.Fatal("the old password still logs in")
+	}
+	again, err := login("rotated-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	again.Disconnect(100)
+}

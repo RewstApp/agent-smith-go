@@ -63,6 +63,8 @@ type deviceState struct {
 	connects     int
 	// pubacks counts every PUBACK the device sent, honoured or not.
 	pubacks int
+	// authRefusals counts CONNECTs refused for a wrong login in generic mode.
+	authRefusals int
 	// loseNextPuback makes the broker ignore the device's next PUBACK: the
 	// message stays in flight, is requeued when the connection drops, and is
 	// redelivered with DUP on the next subscribe - the lost-acknowledgement
@@ -118,10 +120,19 @@ type postback struct {
 
 // hub is the shared state behind the broker and the engine.
 type hub struct {
-	mu        sync.Mutex
-	devices   map[string]*deviceState
-	postbacks map[string]*postback
-	waiters   map[string]chan *postback
+	mu      sync.Mutex
+	devices map[string]*deviceState
+	// Generic MQTT broker mode (sc-139471), on when genericPassword is set:
+	// CONNECT must carry genericUser and genericPassword (a wrong login is
+	// answered with CONNACK return code 4 and counted), and commands are
+	// delivered on genericTopic with {device_id} substituted instead of IoT
+	// Hub's cloud-to-device topic. The password can be changed through the
+	// control surface so a scenario can make the agent's next login fail.
+	genericUser     string
+	genericPassword string
+	genericTopic    string
+	postbacks       map[string]*postback
+	waiters         map[string]chan *postback
 	// postbackBase is what the engine puts in $post_url for PowerShell
 	// commands, e.g. https://127.0.0.1:8443.
 	postbackBase  string
@@ -192,7 +203,7 @@ func (h *hub) flushLocked(deviceID string, d *deviceState) {
 		}
 		m.Attempts++
 		d.inflight[pid] = m
-		topic := fmt.Sprintf("devices/%s/messages/devicebound/", deviceID)
+		topic := h.commandTopic(deviceID)
 		body := make([]byte, 0, 2+len(topic)+2+len(m.Payload))
 		body = append(body, byte(len(topic)>>8), byte(len(topic)))
 		body = append(body, topic...)
@@ -479,6 +490,8 @@ type deviceSnapshot struct {
 	Pubacks   int  `json:"pubacks"`
 	// LoseNextPuback reports whether the next PUBACK is still armed to be lost.
 	LoseNextPuback bool `json:"lose_next_puback"`
+	// AuthRefusals counts CONNECTs refused for a wrong login (generic mode).
+	AuthRefusals int `json:"auth_refusals"`
 }
 
 func (h *hub) snapshot(deviceID string) deviceSnapshot {
@@ -494,7 +507,91 @@ func (h *hub) snapshot(deviceID string) deviceSnapshot {
 		Offline:        time.Now().Before(d.offlineUntil),
 		Pubacks:        d.pubacks,
 		LoseNextPuback: d.loseNextPuback,
+		AuthRefusals:   d.authRefusals,
 	}
+}
+
+// generic reports whether the broker plays a generic MQTT broker.
+func (h *hub) generic() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.genericPassword != ""
+}
+
+// commandTopic is the topic commands for deviceID are delivered on: IoT Hub's
+// cloud-to-device topic, or the generic mode's with {device_id} substituted.
+// The caller holds h.mu.
+func (h *hub) commandTopic(deviceID string) string {
+	if h.genericPassword == "" {
+		return fmt.Sprintf("devices/%s/messages/devicebound/", deviceID)
+	}
+	return strings.ReplaceAll(h.genericTopic, "{device_id}", deviceID)
+}
+
+// isCommandFilter reports whether a SUBSCRIBE filter is deviceID's command
+// subscription.
+func (h *hub) isCommandFilter(deviceID, filter string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.genericPassword == "" {
+		return strings.HasPrefix(filter, "devices/")
+	}
+	return filter == h.commandTopic(deviceID)
+}
+
+// authorized checks a generic-mode CONNECT's login, counting a refusal
+// against the device. IoT Hub mode authorizes everything, as it always has.
+func (h *hub) authorized(deviceID, user, password string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.genericPassword == "" {
+		return true
+	}
+	if user == h.genericUser && password == h.genericPassword {
+		return true
+	}
+	h.device(deviceID).authRefusals++
+	return false
+}
+
+// setGenericPassword changes the password generic mode requires and drops
+// every connection, so each device logs in again at once with whatever it
+// holds. It returns how many connections were dropped.
+func (h *hub) setGenericPassword(password string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.genericPassword = password
+	dropped := 0
+	for _, d := range h.devices {
+		for c := range d.conns {
+			_ = c.conn.Close()
+			dropped++
+		}
+	}
+	return dropped
+}
+
+// handleGenericPassword is POST /_control/generic-password with the new
+// password as the body (sc-139471). Generic mode only; the password is never
+// logged.
+func (h *hub) handleGenericPassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.generic() {
+		http.Error(w, "the broker is not in generic mode", http.StatusConflict)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4096))
+	if err != nil || len(strings.TrimSpace(string(body))) == 0 {
+		http.Error(w, "the body must be the new password", http.StatusBadRequest)
+		return
+	}
+	dropped := h.setGenericPassword(strings.TrimSpace(string(body)))
+	log.Printf("control: generic-mode password changed; %d connection(s) dropped", dropped)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]int{"dropped": dropped})
 }
 
 // recordPostback stores the first result for a post_id and reports whether it
@@ -608,6 +705,7 @@ func (h *hub) engineMux() http.Handler {
 	mux.HandleFunc("/_control/postback-responses", h.handlePostbackResponses)
 	mux.HandleFunc("/_control/proxy", handleProxyStats)
 	mux.HandleFunc("/_control/direct-mqtt", handleDirectMQTT)
+	mux.HandleFunc("/_control/generic-password", h.handleGenericPassword)
 	return mux
 }
 
@@ -860,6 +958,57 @@ func newID() string {
 }
 
 // ── MQTT CONNECT parsing ─────────────────────────────────────────────────────
+
+// connectCredentials extracts the user name and password a CONNECT payload
+// carries, per its connect flags (MQTT 3.1.1 section 3.1): the client id,
+// the will topic and message when the will flag is set, then the user name
+// and the password when their flags are.
+func connectCredentials(payload []byte) (user, password string, err error) {
+	if len(payload) < 2 {
+		return "", "", fmt.Errorf("short CONNECT")
+	}
+	n := int(payload[0])<<8 | int(payload[1])
+	if len(payload) < 2+n+4 {
+		return "", "", fmt.Errorf("short CONNECT variable header")
+	}
+	flags := payload[2+n+1]
+	pos := 2 + n + 1 + 1 + 2
+	field := func() (string, error) {
+		if len(payload) < pos+2 {
+			return "", fmt.Errorf("short CONNECT payload")
+		}
+		l := int(payload[pos])<<8 | int(payload[pos+1])
+		pos += 2
+		if len(payload) < pos+l {
+			return "", fmt.Errorf("short CONNECT payload field")
+		}
+		v := string(payload[pos : pos+l])
+		pos += l
+		return v, nil
+	}
+	if _, err := field(); err != nil { // client id
+		return "", "", err
+	}
+	if flags&0x04 != 0 { // will topic and message
+		if _, err := field(); err != nil {
+			return "", "", err
+		}
+		if _, err := field(); err != nil {
+			return "", "", err
+		}
+	}
+	if flags&0x80 != 0 {
+		if user, err = field(); err != nil {
+			return "", "", err
+		}
+	}
+	if flags&0x40 != 0 {
+		if password, err = field(); err != nil {
+			return "", "", err
+		}
+	}
+	return user, password, nil
+}
 
 // connectClientID extracts the client identifier from a CONNECT payload:
 // protocol name (length-prefixed), level, flags, keepalive, then client id.

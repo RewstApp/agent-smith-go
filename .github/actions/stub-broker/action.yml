@@ -78,6 +78,17 @@ inputs:
     description: "Port for the HTTP proxy when proxy is true"
     required: false
     default: "3128"
+  generic_auth:
+    description: >-
+      user:password to play a generic MQTT broker with (sc-139471): CONNECT
+      must carry this login, a wrong one is refused with return code 4, and
+      commands are delivered on generic_topic. Empty plays IoT Hub.
+    required: false
+    default: ""
+  generic_topic:
+    description: "The command topic in generic mode; {device_id} is the client id"
+    required: false
+    default: "agents/{device_id}/commands"
   postback_port:
     description: >
       TLS port for the stand-in engine's postback receiver, served with the
@@ -99,6 +110,9 @@ outputs:
   log_file:
     description: "Path the broker's own log is written to"
     value: ${{ steps.paths.outputs.log_file }}
+  ca_file:
+    description: "Path of the broker's CA certificate PEM"
+    value: ${{ steps.paths.outputs.ca_file }}
 
 runs:
   using: composite
@@ -142,12 +156,17 @@ runs:
         PROXY: ${{ inputs.proxy }}
         WS_PORT: ${{ inputs.ws_port }}
         PROXY_PORT: ${{ inputs.proxy_port }}
+        GENERIC_AUTH: ${{ inputs.generic_auth }}
+        GENERIC_TOPIC: ${{ inputs.generic_topic }}
       run: |
         set -euo pipefail
         printf 'withhold' > "$MODE_FILE"
         proxy_args=()
         if [ "$PROXY" = "true" ]; then
           proxy_args=(-ws-listen ":$WS_PORT" -proxy-listen ":$PROXY_PORT")
+        fi
+        if [ -n "$GENERIC_AUTH" ]; then
+          proxy_args+=(-generic-auth "$GENERIC_AUTH" -generic-topic "$GENERIC_TOPIC")
         fi
         rm -f "$CA_FILE"
         # The fixture is behind the `integration` build tag; see its package doc.
@@ -216,6 +235,8 @@ runs:
         PROXY: ${{ inputs.proxy }}
         WS_PORT: ${{ inputs.ws_port }}
         PROXY_PORT: ${{ inputs.proxy_port }}
+        GENERIC_AUTH: ${{ inputs.generic_auth }}
+        GENERIC_TOPIC: ${{ inputs.generic_topic }}
       run: |
         $ErrorActionPreference = 'Stop'
         Set-Content -Path $env:MODE_FILE -Value 'withhold' -NoNewline
@@ -248,6 +269,12 @@ runs:
           $arguments += @(
             "-ws-listen", "`":$($env:WS_PORT)`"",
             "-proxy-listen", "`":$($env:PROXY_PORT)`""
+          )
+        }
+        if ($env:GENERIC_AUTH) {
+          $arguments += @(
+            "-generic-auth", "`"$($env:GENERIC_AUTH)`"",
+            "-generic-topic", "`"$($env:GENERIC_TOPIC)`""
           )
         }
         $arguments = $arguments -join ' '

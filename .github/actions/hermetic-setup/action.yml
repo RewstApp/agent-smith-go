@@ -46,6 +46,16 @@ inputs:
       (sc-129691); see the stub-broker action.
     required: false
     default: "false"
+  generic:
+    description: >-
+      "true" plays a generic MQTT broker instead of IoT Hub (sc-139471): the
+      stub broker requires the login agent:<generic_password output> and
+      delivers commands on hermetic/{device_id}/commands, and the stub config
+      endpoint serves broker "mqtt" with that URL, login, the stub's CA as
+      mqtt_ca_pem and that topic - and without IoT Hub's shared_access_key
+      and azure_iot_hub_host, which a generic broker does not need.
+    required: false
+    default: "false"
   direct_mqtt:
     description: >-
       "refuse" makes the stub broker close direct MQTT connections on 8883
@@ -74,6 +84,9 @@ outputs:
   config_url:
     description: "The stub config endpoint URL the agent was installed from"
     value: ${{ steps.config.outputs.url }}
+  generic_password:
+    description: "The password the generic broker requires (generic only; a fixed test credential)"
+    value: ${{ steps.generic.outputs.password }}
 
 runs:
   using: composite
@@ -97,6 +110,8 @@ runs:
       with:
         mode: start
         proxy: ${{ inputs.proxy }}
+        generic_auth: ${{ inputs.generic == 'true' && 'agent:hermetic-generic-s3cret' || '' }}
+        generic_topic: hermetic/{device_id}/commands
 
     - name: Acknowledge subscriptions
       uses: ./.github/actions/stub-broker
@@ -113,6 +128,32 @@ runs:
         if ($state.accept) { throw "the stub broker still accepts direct MQTT" }
         Write-Output "direct MQTT on 8883 is refused; only the proxy reaches the broker"
 
+    - name: Write the generic broker configuration
+      if: inputs.generic == 'true'
+      id: generic
+      shell: pwsh
+      env:
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+        CA_FILE: ${{ steps.broker.outputs.ca_file }}
+        HOST: ${{ steps.broker.outputs.host }}
+      run: |
+        $password = 'hermetic-generic-s3cret'
+        $config = [ordered]@{
+          broker             = 'mqtt'
+          mqtt_broker_url    = "tls://$($env:HOST):8883"
+          mqtt_username      = 'agent'
+          mqtt_password      = $password
+          mqtt_ca_pem        = (Get-Content -Raw -Path $env:CA_FILE)
+          mqtt_command_topic = 'hermetic/{device_id}/commands'
+          shared_access_key  = $null
+          azure_iot_hub_host = $null
+        }
+        $path = Join-Path $env:RUNNER_TEMP_DIR 'generic-broker-config.json'
+        $config | ConvertTo-Json | Set-Content -Path $path -NoNewline
+        "file=$path"         >> $env:GITHUB_OUTPUT
+        "password=$password" >> $env:GITHUB_OUTPUT
+        Write-Output "serving a generic MQTT broker configuration for tls://$($env:HOST):8883"
+
     - name: Start stub config endpoint pointing at the fixture
       id: config
       uses: ./.github/actions/stub-config
@@ -122,6 +163,7 @@ runs:
         device_id: ${{ inputs.device_id }}
         hub_host: ${{ steps.broker.outputs.host }}
         engine_host: ${{ steps.broker.outputs.engine_host }}
+        extra_config_file: ${{ steps.generic.outputs.file }}
 
     - name: Serve a valid configuration
       uses: ./.github/actions/stub-config

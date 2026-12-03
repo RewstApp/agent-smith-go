@@ -910,6 +910,11 @@ func (svc *serviceContext) publishReported(
 	if svc.publishHealth != nil {
 		return svc.publishHealth(client, props)
 	}
+	if client == nil {
+		// A generic broker has no device twin (sc-139471): nothing to
+		// publish to, and the health file is still written.
+		return nil
+	}
 	return mqtt.UpdateReportedPropertiesRID(client, props, rid, utils.MqttPublishTimeout)
 }
 

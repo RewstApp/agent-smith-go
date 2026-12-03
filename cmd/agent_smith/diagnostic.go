@@ -49,6 +49,9 @@ type tlsDialer interface {
 	// answered with. An error is a transport failure: any answer, a 4xx
 	// included, proves the path is open (sc-132998).
 	Head(proxy *url.URL, rawURL string) (int, error)
+	// DialBroker opens the connection a generic MQTT broker's URL names, the
+	// way the agent does (sc-139471), and says why it failed.
+	DialBroker(broker *url.URL, cfg *tls.Config, proxy *url.URL) error
 }
 
 type defaultTLSDialer struct{}
@@ -63,6 +66,10 @@ func (d *defaultTLSDialer) DialViaProxy(proxy *url.URL, host, port string) bool 
 
 func (d *defaultTLSDialer) Head(proxy *url.URL, rawURL string) (int, error) {
 	return headRequest(proxy, rawURL)
+}
+
+func (d *defaultTLSDialer) DialBroker(broker *url.URL, cfg *tls.Config, proxy *url.URL) error {
+	return dialBroker(broker, cfg, proxy)
 }
 
 // logFileOpener abstracts os.Open so tests can inject an in-memory reader.
@@ -515,6 +522,11 @@ func runConnectivityTestWith(target agentInfo, dialer tlsDialer) {
 		return
 	}
 
+	if target.Device.GenericBroker() {
+		runBrokerConnectivity(*target.Device, dialer)
+		return
+	}
+
 	host := target.Device.AzureIotHubHost
 	if host == "" {
 		printResult(checkHubConfigured, false, "Azure IoT Hub host not configured")
@@ -950,6 +962,111 @@ func testTLSConnectionViaProxy(proxy *url.URL, host, port string) bool {
 	defer func() { _ = conn.Close() }()
 	tunneled := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 	return tunneled.HandshakeContext(ctx) == nil
+}
+
+// runBrokerConnectivity checks a generic MQTT broker (sc-139471): IoT Hub's
+// 8883 and 443 probes mean nothing for it, so the one probe is the
+// connection mqtt_broker_url names, made the way the agent makes it, and the
+// verdict names the transport.
+func runBrokerConnectivity(device agent.Device, dialer tlsDialer) {
+	if err := device.ValidateBroker(); err != nil {
+		printResult(checkHubConfigured, false, "The MQTT broker settings are invalid: "+err.Error())
+		return
+	}
+	broker, _ := device.GenericBrokerURL()
+	cfg, _ := device.MqttTLSConfig()
+	shown := utils.RedactURL(broker.String())
+
+	explicit := strings.TrimSpace(device.ProxyURL)
+	proxyFn, err := utils.ResolveProxy(explicit)
+	if err != nil {
+		printResult(
+			checkHubProxyURL,
+			false,
+			fmt.Sprintf("proxy_url is invalid and is ignored: %v", err),
+		)
+		explicit = ""
+		proxyFn, _ = utils.ResolveProxy("")
+	}
+	via := mqtt.BrokerProxy(proxyFn, broker)
+	transport := mqtt.Transport(broker)
+	if via != nil {
+		transport += " through " + utils.DescribeProxy(via)
+	}
+	trust := "the system trust store"
+	if device.MqttCAPEM != "" {
+		trust += " and mqtt_ca_pem"
+	}
+
+	dprintf("    Broker: %s (generic MQTT)\n", shown)
+	dprintf("    Command topic: %s\n", device.CommandTopic())
+	if via != nil {
+		source := "the environment of this shell"
+		if explicit != "" {
+			source = "proxy_url"
+		}
+		dprintf("    Proxy: %s (from %s)\n", utils.DescribeProxy(via), source)
+	} else {
+		dprintf("    Proxy: none\n")
+	}
+	dprintf("    Testing %s... ", transport)
+	err = dialer.DialBroker(broker, cfg, via)
+	dprintln(okOrFailed(err == nil))
+
+	fields := map[string]any{"broker": shown, "transport": transport}
+	detail := fmt.Sprintf("%s to %s, verified against %s", transport, broker.Host, trust)
+	if err != nil {
+		fields["error"] = err.Error()
+		detail += ": " + err.Error()
+	}
+	report(checkResult{
+		Name:     checkHubBroker,
+		OK:       err == nil,
+		Advisory: true,
+		Detail:   detail,
+		Fields:   fields,
+	})
+	if err != nil {
+		printResult(checkHubTransport, false, "No transport reaches the MQTT broker")
+		dprintln()
+		dprintln("    Troubleshooting tips:")
+		dprintln("    - Check firewall rules for outbound port", broker.Port())
+		dprintln("    - Verify DNS resolution for", broker.Hostname())
+		dprintln(
+			"    - A certificate error means mqtt_ca_pem does not hold the CA that issued the broker's certificate",
+		)
+		return
+	}
+	report(checkResult{
+		Name:   checkHubTransport,
+		OK:     true,
+		Detail: "The agent connects with " + transport,
+		Fields: map[string]any{"transport": transport},
+	})
+}
+
+// dialBroker opens the connection broker names the way the agent's transport
+// does: through proxy for a WebSocket when one applies, then TLS verified
+// against cfg (the system store plus mqtt_ca_pem, with the client
+// certificate) for the encrypted schemes. The plain schemes only connect.
+func dialBroker(broker *url.URL, cfg *tls.Config, proxy *url.URL) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if broker.Scheme != "ws" && broker.Scheme != "wss" {
+		proxy = nil
+	}
+	conn, err := utils.DialTunnel(ctx, proxy, broker.Host)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	switch broker.Scheme {
+	case "tcp", "mqtt", "ws":
+		return nil
+	}
+	c := cfg.Clone()
+	c.ServerName = broker.Hostname()
+	return tls.Client(conn, c).HandshakeContext(ctx)
 }
 
 func testTLSConnection(host, port string) bool {

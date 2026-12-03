@@ -806,13 +806,19 @@ func (svc *serviceContext) runCycle(
 		lost <- struct{}{}
 	}
 
-	topic := fmt.Sprintf("devices/%s/messages/devicebound/#", device.DeviceId)
+	// IoT Hub's cloud-to-device topic, or a generic broker's
+	// mqtt_command_topic (sc-139471).
+	topic := device.CommandTopic()
+	// Only IoT Hub has a device twin and a SAS token; a generic broker's cycle
+	// skips the reported properties, the runtime settings and the token
+	// renewal, and its health reporter writes health.json without publishing.
+	hasTwin := !device.GenericBroker()
 	qos := byte(1)
 	if device.MqttQos != nil {
 		qos = *device.MqttQos
 	}
 
-	disconnectQuiesce := (uint)(mqtt.DefaultDisconnectQuiesce / time.Millisecond)
+	disconnectQuiesce := uint(mqtt.DefaultDisconnectQuiesce / time.Millisecond)
 	client := mqtt.NewClient(opts)
 	subscribed := false
 	defer func() {
@@ -885,16 +891,20 @@ func (svc *serviceContext) runCycle(
 		)
 	}
 
-	base := svc.reportedBase()
-	err = mqtt.UpdateReportedProperties(client, base, utils.MqttPublishTimeout)
-	if err != nil {
-		logger.Warn("Failed to update device twin reported properties", "error", err)
+	if hasTwin {
+		base := svc.reportedBase()
+		err = mqtt.UpdateReportedProperties(client, base, utils.MqttPublishTimeout)
+		if err != nil {
+			logger.Warn("Failed to update device twin reported properties", "error", err)
+		} else {
+			logger.Info(
+				"Device twin reported properties updated",
+				"agent_version", base.AgentVersion,
+				"release_channel", base.ReleaseChannel,
+			)
+		}
 	} else {
-		logger.Info(
-			"Device twin reported properties updated",
-			"agent_version", base.AgentVersion,
-			"release_channel", base.ReleaseChannel,
-		)
+		svc.noteGenericBroker(logger)
 	}
 
 	// Raised first during teardown (registered after the MQTT teardown defer so
@@ -967,20 +977,30 @@ func (svc *serviceContext) runCycle(
 	// flight when the service stops cannot write the health file or log after
 	// the service has closed its log (the test suite's temp-dir cleanup caught
 	// exactly that on Windows and macOS).
+	// Without a twin the reporter is handed no client: it publishes nothing
+	// and still keeps health.json current for --diagnostic and the bundle.
 	healthDone := make(chan struct{})
+	twinClient := client
+	if !hasTwin {
+		twinClient = nil
+	}
 	utils.SafeGo(logger, func() {
 		defer close(healthDone)
-		svc.reportHealth(cycleCtx, client, notifier, logger, reportConnected)
-		svc.healthLoop(cycleCtx, client, device, notifier, logger)
+		svc.reportHealth(cycleCtx, twinClient, notifier, logger, reportConnected)
+		svc.healthLoop(cycleCtx, twinClient, device, notifier, logger)
 	}, "scope", "fleet_health")
 	// Runtime settings from the device twin (sc-129688): subscribe to the
 	// desired properties, read the whole twin, and apply changes for the life
 	// of the cycle. Cycle-scoped and joined like the health reporter.
 	settingsDone := make(chan struct{})
-	utils.SafeGo(logger, func() {
-		defer close(settingsDone)
-		svc.twinSettingsLoop(cycleCtx, client, device, logger)
-	}, "scope", "twin_settings")
+	if hasTwin {
+		utils.SafeGo(logger, func() {
+			defer close(settingsDone)
+			svc.twinSettingsLoop(cycleCtx, client, device, logger)
+		}, "scope", "twin_settings")
+	} else {
+		close(settingsDone)
+	}
 	defer func() {
 		cycleCancel()
 		<-healthDone
@@ -1014,10 +1034,16 @@ func (svc *serviceContext) runCycle(
 	// token — keeping the connection effectively continuous and reserving the
 	// "Connection lost" log for genuine faults. Like the lost-connection path it
 	// clears the reconnect backoff so the fresh cycle starts promptly.
+	// A generic broker has no SAS token, so its cycle has no renewal: the
+	// nil channel never fires.
 	tokenLifetime := device.SasTokenLifetime()
-	renewAfter := tokenLifetime - utils.SasTokenRenewMargin(tokenLifetime)
-	renewTimer := time.NewTimer(renewAfter)
-	defer renewTimer.Stop()
+	renewAfter, renews := sasRenewal(device)
+	var renew <-chan time.Time
+	if renews {
+		renewTimer := time.NewTimer(renewAfter)
+		defer renewTimer.Stop()
+		renew = renewTimer.C
+	}
 
 	select {
 	case <-stopped:
@@ -1039,7 +1065,7 @@ func (svc *serviceContext) runCycle(
 		)
 		_ = notifier.Notify("AgentStatus:Reconnecting") // Best effort notification
 		return false, true, 0
-	case <-renewTimer.C:
+	case <-renew:
 		logger.Info(
 			"Renewing SAS token before expiry",
 			"token_lifetime", tokenLifetime,

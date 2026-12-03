@@ -31,13 +31,9 @@ func validateConfiguration(device agent.Device) error {
 	if device.RewstEngineHost == "" {
 		return fmt.Errorf("missing required field: rewst_engine_host")
 	}
-	if device.SharedAccessKey == "" {
-		return fmt.Errorf("missing required field: shared_access_key")
-	}
-	if device.AzureIotHubHost == "" {
-		return fmt.Errorf("missing required field: azure_iot_hub_host")
-	}
-	return nil
+	// IoT Hub's shared_access_key and azure_iot_hub_host, or a generic
+	// broker's URL, credential and TLS material (sc-139471).
+	return device.ValidateBroker()
 }
 
 func runConfig(params *configContext) error {

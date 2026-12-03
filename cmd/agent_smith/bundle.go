@@ -351,7 +351,13 @@ func redactConfig(raw []byte) ([]byte, []string, error) {
 			doc[key] = bundleRedacted
 		}
 	}
-	if raw, ok := doc["proxy_url"].(string); ok && strings.TrimSpace(raw) != "" {
+	// The proxy URL and a generic broker's URL (sc-139471) may carry
+	// user:password@.
+	for _, key := range []string{"proxy_url", "mqtt_broker_url"} {
+		raw, ok := doc[key].(string)
+		if !ok || strings.TrimSpace(raw) == "" {
+			continue
+		}
 		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.User != nil {
 			if password, ok := u.User.Password(); ok && password != "" {
 				secrets = append(secrets, password)
@@ -363,7 +369,7 @@ func redactConfig(raw []byte) ([]byte, []string, error) {
 				secrets = append(secrets, u.User.Username()+"@")
 			}
 		}
-		doc["proxy_url"] = utils.RedactURL(raw)
+		doc[key] = utils.RedactURL(raw)
 	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
