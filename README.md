@@ -171,13 +171,28 @@ topic write agents/#
 pattern read agents/%c/commands
 ```
 
-Create the logins with `mosquitto_passwd /etc/mosquitto/passwd web-01-device`
-(and `rewst-sender`), then send a command:
+Create the logins - `-c` creates the file, so use it for the first one only -
+and reload Mosquitto:
+
+```bash
+mosquitto_passwd -c /etc/mosquitto/passwd rewst-sender
+mosquitto_passwd /etc/mosquitto/passwd web-01-device
+```
+
+Then send a command:
 
 ```bash
 mosquitto_pub -h mqtt.your.server -p 8883 --cafile ca.pem -u rewst-sender -P '...' -q 1 \
   -t agents/web-01-device/commands -m '{"post_id": "my-run-42", "commands": "<base64>"}'
 ```
+
+**Switching an installed agent, or changing its broker settings:** they come
+only from the config endpoint, at install. `--update` keeps them as they
+are (it has no flags for them), and the device twin cannot change them -
+a generic broker has none. Run the install again against your endpoint to
+move an agent from IoT Hub to your broker, or to give it a new URL,
+password, certificate or topic; the reinstall replaces `config.json` and
+restarts the service.
 
 `--diagnostic` dials the broker the way the agent does - TLS checked against
 the system store and `mqtt_ca_pem`, with the client certificate, through the
@@ -468,6 +483,18 @@ class Configure(BaseHTTPRequestHandler):
 HTTPServer(("0.0.0.0", 8080), Configure).serve_forever()
 ```
 
+For your own broker (see "Or: your own MQTT broker"), serve this
+configuration instead; the handler is the same:
+
+```python
+CONFIG = {"configuration": {
+    "device_id": "web-01-device", "rewst_org_id": "YOUR_ORG_ID",
+    "rewst_engine_host": "engine.your.server",
+    "broker": "mqtt", "mqtt_broker_url": "tls://mqtt.your.server:8883",
+    "mqtt_username": "web-01-device", "mqtt_password": "<the device's broker password>",
+}}
+```
+
 The sample speaks plain HTTP for a lab; the secret travels in the clear,
 so put TLS in front of it (and use `https://` in `--config-url`) for
 anything beyond that. It also hands every host the same device, so it
@@ -476,8 +503,9 @@ registry (the service SDKs or the REST API) and answer with that device's id
 and key. Nothing in the request is unique on its own (`hostname` and
 `mac_address` repeat on machines cloned from one image), so key on more than
 one field, or create a new device for every install and retire the stale
-ones. Then send step 5's message to the device through your hub and receive
-step 6's postback at
+ones; with your own broker, create a login per host on it instead. Then
+send step 5's message to the device through your hub, or publish it to the
+device's command topic on your broker, and receive step 6's postback at
 `https://engine.your.server/webhooks/custom/action/...`.
 
 For the whole loop with nothing but the repository, the hermetic e2e jobs
