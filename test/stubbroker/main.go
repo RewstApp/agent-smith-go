@@ -120,6 +120,16 @@ func main() {
 		"",
 		"address for the HTTP proxy, which tunnels any :443 to -ws-listen; empty disables; needs -ws-listen",
 	)
+	genericAuth := flag.String(
+		"generic-auth",
+		"",
+		"user:password a generic MQTT broker requires in CONNECT (sc-139471); empty plays IoT Hub",
+	)
+	genericTopic := flag.String(
+		"generic-topic",
+		"agents/{device_id}/commands",
+		"the command topic in generic mode; {device_id} is the client id",
+	)
 	proxyAuth := flag.String(
 		"proxy-auth",
 		"agent:s3cret-proxy",
@@ -188,6 +198,14 @@ func main() {
 		postbackBase = "https://" + hostPort(*host, *postbackListen)
 	}
 	h := newHub(postbackBase, *engineTimeout)
+	if *genericAuth != "" {
+		user, password, ok := strings.Cut(*genericAuth, ":")
+		if !ok || password == "" {
+			log.Fatal("-generic-auth must be user:password")
+		}
+		h.genericUser, h.genericPassword, h.genericTopic = user, password, *genericTopic
+		log.Printf("generic MQTT broker mode: user %q, command topic %q", user, *genericTopic)
+	}
 	broker = h
 	if *engineListen != "" {
 		go func() {
@@ -373,6 +391,19 @@ func serve(conn net.Conn, modeFile string) {
 			} else {
 				log.Printf("[%s] CONNECT without a parseable client id: %v", remote, err)
 			}
+			if broker != nil && broker.generic() {
+				user, password, err := connectCredentials(payload)
+				if err != nil || !broker.authorized(client.clientID, user, password) {
+					// Return code 4: bad user name or password. The password
+					// itself is never logged.
+					log.Printf(
+						"[%s] CONNECT (client %q, user %q) refused: bad user name or password",
+						remote, client.clientID, user,
+					)
+					_ = client.write(pktConnack, 0, []byte{0x00, 0x04})
+					return
+				}
+			}
 			if broker != nil && client.clientID != "" &&
 				!broker.connected(client.clientID, client) {
 				// Offline through the control surface: close without a CONNACK, the
@@ -426,7 +457,7 @@ func serve(conn net.Conn, modeFile string) {
 			c2d, twinDesired := false, false
 			for _, f := range filters {
 				switch {
-				case strings.HasPrefix(f, "devices/"):
+				case broker != nil && broker.isCommandFilter(client.clientID, f):
 					suback = append(suback, 0x01)
 					c2d = true
 				case f == twinDesiredFilter:

@@ -69,6 +69,13 @@ inputs:
     description: "rewst_engine_host served in the configuration (host[:port]); a .invalid host unless the scenario expects postbacks (to the stub engine)"
     required: false
     default: "engine.invalid"
+  extra_config_file:
+    description: >-
+      A JSON object merged into the configuration served in ok mode, read per
+      request; a null value removes the key (sc-139471: a generic MQTT
+      broker's settings, without IoT Hub's). Only takes effect at mode=start.
+    required: false
+    default: ""
 outputs:
   url:
     description: "Config endpoint URL to pass as --config-url"
@@ -117,9 +124,14 @@ runs:
         DEVICE_ID: ${{ inputs.device_id }}
         HUB_HOST: ${{ inputs.hub_host }}
         ENGINE_HOST: ${{ inputs.engine_host }}
+        EXTRA_CONFIG: ${{ inputs.extra_config_file }}
       run: |
         set -euo pipefail
         printf 'oversized' > "$MODE_FILE"
+        extra_args=()
+        if [ -n "$EXTRA_CONFIG" ]; then
+          extra_args=(-extra-config "$EXTRA_CONFIG")
+        fi
         rm -f "$LOG_FILE"
         # The fixture is behind the `integration` build tag; see its package doc.
         go build -tags integration -o "$WORKDIR/stubconfig" ./test/stubconfig
@@ -136,6 +148,7 @@ runs:
           -device-id "$DEVICE_ID" \
           -hub-host "$HUB_HOST" \
           -engine-host "$ENGINE_HOST" \
+          ${extra_args[@]+"${extra_args[@]}"} \
           -log "$LOG_FILE" > /dev/null 2>&1 &
         echo $! > "$PID_FILE"
         echo "Stub config endpoint started (pid $(cat "$PID_FILE"))"
@@ -155,6 +168,7 @@ runs:
         DEVICE_ID: ${{ inputs.device_id }}
         HUB_HOST: ${{ inputs.hub_host }}
         ENGINE_HOST: ${{ inputs.engine_host }}
+        EXTRA_CONFIG: ${{ inputs.extra_config_file }}
       run: |
         $ErrorActionPreference = 'Stop'
         Set-Content -Path $env:MODE_FILE -Value 'oversized' -NoNewline
@@ -181,7 +195,11 @@ runs:
           "-hub-host", "`"$($env:HUB_HOST)`"",
           "-engine-host", "`"$($env:ENGINE_HOST)`"",
           "-log", "`"$($env:LOG_FILE)`""
-        ) -join ' '
+        )
+        if ($env:EXTRA_CONFIG) {
+          $arguments += @("-extra-config", "`"$($env:EXTRA_CONFIG)`"")
+        }
+        $arguments = $arguments -join ' '
         $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create `
           -Arguments @{ CommandLine = $arguments }
         if ($created.ReturnValue -ne 0) {

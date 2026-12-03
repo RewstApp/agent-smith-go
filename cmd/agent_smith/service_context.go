@@ -123,6 +123,9 @@ type serviceContext struct {
 	lastUpdateDir     string
 	updateUnconfirmed atomic.Bool
 	updatesDir        string
+	// genericNoted records that the IoT Hub features a generic MQTT broker
+	// skips have been named in the log, once per process (sc-139471).
+	genericNoted atomic.Bool
 	// sampleProcess reads the process's resource usage for the health
 	// object (sc-132992); nil is agent.SampleProcessUsage. Tests only.
 	sampleProcess func(context.Context) (agent.ProcessUsage, error)

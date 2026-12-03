@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -34,6 +35,8 @@ type mockTLSDialer struct {
 	// answers 404, the engine's answer to a post id it does not know.
 	headStatus int
 	headErr    error
+	// brokerErr answers DialBroker.
+	brokerErr error
 }
 
 func (m *mockTLSDialer) Dial(host, port string) bool {
@@ -50,6 +53,15 @@ func (m *mockTLSDialer) DialViaProxy(proxy *url.URL, host, port string) bool {
 		return *m.viaProxy
 	}
 	return m.result
+}
+
+func (m *mockTLSDialer) DialBroker(broker *url.URL, _ *tls.Config, proxy *url.URL) error {
+	call := "broker " + broker.String()
+	if proxy != nil {
+		call = "broker via " + proxy.Redacted() + " " + broker.String()
+	}
+	m.calls = append(m.calls, call)
+	return m.brokerErr
 }
 
 func (m *mockTLSDialer) Head(proxy *url.URL, rawURL string) (int, error) {

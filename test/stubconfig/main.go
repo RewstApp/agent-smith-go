@@ -104,6 +104,12 @@ func main() {
 			"scenario asserts the install completes, not that it connects",
 	)
 	logPath := flag.String("log", "", "path to write this endpoint's log to (defaults to stderr)")
+	extraConfig := flag.String(
+		"extra-config",
+		"",
+		"path to a JSON object merged into the configuration served in ok mode, read per "+
+			"request; a null value removes the key (sc-139471: a generic MQTT broker's settings)",
+	)
 	flag.Parse()
 
 	// Redirected here rather than by the launching shell for the same reason the
@@ -138,7 +144,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		handle(w, r, *modeFile, *oversizedBytes, config)
+		handle(w, r, *modeFile, *oversizedBytes, config, *extraConfig)
 	})
 
 	server := &http.Server{
@@ -184,6 +190,7 @@ func handle(
 	modeFile string,
 	oversizedBytes int64,
 	config deviceConfig,
+	extraConfig string,
 ) {
 	arrived := time.Now().Format("2006-01-02T15:04:05.000Z07:00")
 	// Presence only, never the value: the config secret is a repository secret
@@ -191,7 +198,7 @@ func handle(
 	haveSecret := r.Header.Get("x-rewst-secret") != ""
 
 	if currentModeIsOk(modeFile) {
-		serveConfig(w, r, arrived, haveSecret, config)
+		serveConfig(w, r, arrived, haveSecret, config, extraConfig)
 		return
 	}
 	serveOversized(w, r, arrived, haveSecret, oversizedBytes)
@@ -207,8 +214,9 @@ func serveConfig(
 	arrived string,
 	haveSecret bool,
 	config deviceConfig,
+	extraConfig string,
 ) {
-	body, err := json.Marshal(configResponse{Configuration: config})
+	body, err := configBody(config, extraConfig)
 	if err != nil {
 		// Unreachable for this fixed payload, but failing loudly beats serving a
 		// truncated body the agent would report as a parse error.
@@ -225,6 +233,40 @@ func serveConfig(
 	if _, err := w.Write(body); err != nil {
 		log.Printf("%s failed to write config payload: %v", arrived, err)
 	}
+}
+
+// configBody is the response envelope around config with the extra
+// configuration file, when there is one, merged in: its keys replace the
+// configuration's, and a null removes one - so a generic MQTT broker's
+// configuration can be served without IoT Hub's fields (sc-139471).
+func configBody(config deviceConfig, extraConfig string) ([]byte, error) {
+	if extraConfig == "" {
+		return json.Marshal(configResponse{Configuration: config})
+	}
+	base, err := json.Marshal(config)
+	if err != nil {
+		return nil, err
+	}
+	var merged map[string]any
+	if err := json.Unmarshal(base, &merged); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(extraConfig)
+	if err != nil {
+		return nil, err
+	}
+	var extra map[string]any
+	if err := json.Unmarshal(raw, &extra); err != nil {
+		return nil, fmt.Errorf("%s is not a JSON object: %w", extraConfig, err)
+	}
+	for k, v := range extra {
+		if v == nil {
+			delete(merged, k)
+			continue
+		}
+		merged[k] = v
+	}
+	return json.Marshal(map[string]any{"configuration": merged})
 }
 
 // serveOversized streams total bytes of filler, or as many as the client will

@@ -385,6 +385,8 @@ func TestSecretConfigKeys_CoverEveryCredentialField(t *testing.T) {
 			t.Errorf("SecretConfigKeys lists %q, which is not a Device field", k)
 		}
 	}
+	// The URLs whose user:password@ Redacted masks (sc-129691, sc-139471).
+	urlField := map[string]bool{"proxy_url": true, "mqtt_broker_url": true}
 	redacted := reflect.ValueOf(filled.Redacted())
 	for i := 0; i < redacted.NumField(); i++ {
 		f := redacted.Type().Field(i)
@@ -396,9 +398,9 @@ func TestSecretConfigKeys_CoverEveryCredentialField(t *testing.T) {
 		switch {
 		case listed[name] && got != RedactedValue:
 			t.Errorf("Redacted leaves %s as %q", name, got)
-		case name == "proxy_url" && got != "[unparseable proxy URL withheld]":
-			t.Errorf("Redacted leaves proxy_url as %q", got)
-		case !listed[name] && name != "proxy_url" && got != "value-of-"+name:
+		case urlField[name] && got != "[unparseable proxy URL withheld]":
+			t.Errorf("Redacted leaves %s as %q", name, got)
+		case !listed[name] && !urlField[name] && got != "value-of-"+name:
 			t.Errorf("Redacted changed %s to %q", name, got)
 		}
 	}

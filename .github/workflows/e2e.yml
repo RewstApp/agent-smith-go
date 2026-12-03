@@ -1987,6 +1987,148 @@ jobs:
         with:
           mode: stop
 
+  # ---- A generic MQTT broker as the command gateway (sc-139471) ----
+  # The stub broker plays a generic MQTT 3.1.1 broker: a username and password
+  # it checks, commands on hermetic/{device_id}/commands, and no device twin.
+  # The agent is installed with broker "mqtt" from a configuration that has no
+  # IoT Hub fields at all, runs a command over the broker with its postback
+  # asserted, is refused (and says so) when the broker's password changes
+  # under it, and logs in again once it is restored - without the password
+  # ever reaching its log.
+  hermetic-generic-broker:
+    permissions:
+      contents: read
+    needs: [build, build-integration-test, set-matrix]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.set-matrix.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up the hermetic scenario against a generic MQTT broker
+        timeout-minutes: 20
+        id: setup
+        uses: ./.github/actions/hermetic-setup
+        with:
+          os: ${{ matrix.os }}
+          binary: ${{ matrix.binary }}
+          org_id: ${{ vars.IT_ORG_ID }}
+          device_id: hermetic-${{ github.run_id }}-${{ matrix.os }}-generic-broker
+          service: ${{ matrix.service }}
+          log_file: ${{ matrix.log_file }}
+          generic: "true"
+
+      - name: Assert the agent subscribed to the configured topic and named what it skips
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-contains
+        with:
+          log_file: ${{ matrix.log_file }}
+          patterns: |
+            topic=hermetic/${{ steps.setup.outputs.device_id }}/commands
+            Connected to a generic MQTT broker; IoT Hub features are skipped
+
+      - name: Send a command over the generic broker
+        timeout-minutes: 20
+        uses: ./.github/actions/send-command
+        with:
+          trigger_url: ${{ steps.setup.outputs.trigger_url }}
+          device_id: ${{ steps.setup.outputs.device_id }}
+          scenario: success
+
+      - name: Baseline "Subscribed to messages" before the password change
+        id: bl_subscribed
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Subscribed to messages"
+
+      - name: Change the broker's password under the connected agent
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-set-generic-password
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          PASSWORD: hermetic-rotated-s3cret
+
+      - name: Wait for the agent's login to be refused
+        timeout-minutes: 5
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: bad user name or password
+          baseline_count: "0"
+          max_attempts: "60"
+          interval_seconds: "2"
+
+      - name: Assert the broker counted the refused login
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-device-snapshot
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          MIN_AUTH_REFUSALS: "1"
+          TIMEOUT_SECONDS: "30"
+
+      - name: Restore the password the agent was configured with
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-set-generic-password
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          PASSWORD: ${{ steps.setup.outputs.generic_password }}
+
+      - name: Wait for the agent to log in and subscribe again
+        timeout-minutes: 6
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Subscribed to messages
+          baseline_count: ${{ steps.bl_subscribed.outputs.count }}
+          max_attempts: "120"
+          interval_seconds: "2"
+
+      - name: Send a command after the agent logged in again
+        timeout-minutes: 20
+        uses: ./.github/actions/send-command
+        with:
+          trigger_url: ${{ steps.setup.outputs.trigger_url }}
+          device_id: ${{ steps.setup.outputs.device_id }}
+          scenario: success
+
+      - name: Assert the broker password never reached the agent log
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-missing
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: ${{ steps.setup.outputs.generic_password }}
+
+      - name: Dump agent log on failure
+        if: failure()
+        uses: ./.github/actions/dump-agent-log
+        with:
+          log_file: ${{ matrix.log_file }}
+
+      - name: Stop stub config endpoint
+        timeout-minutes: 15
+        if: always()
+        uses: ./.github/actions/stub-config
+        with:
+          mode: stop
+
+      - name: Stop stub broker and engine
+        timeout-minutes: 15
+        if: always()
+        uses: ./.github/actions/stub-broker
+        with:
+          mode: stop
+
   e2e-go:
     permissions:
       contents: read

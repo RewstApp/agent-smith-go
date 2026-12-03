@@ -38,6 +38,10 @@ func openConnection(proxy utils.ProxyFunc) mqtt.OpenConnectionFunc {
 				broker.Host,
 				o.TLSConfig,
 			)
+		case "tcp", "mqtt":
+			// A generic broker's plain transport, allowed only by
+			// mqtt_allow_insecure (sc-139471).
+			return (&net.Dialer{Timeout: timeout}).Dial("tcp", broker.Host)
 		default:
 			return nil, fmt.Errorf("unsupported broker scheme %q", broker.Scheme)
 		}

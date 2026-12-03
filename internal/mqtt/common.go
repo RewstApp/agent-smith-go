@@ -85,7 +85,13 @@ func NewClientOptions(device agent.Device, proxy utils.ProxyFunc) (*mqtt.ClientO
 	)
 
 	switch device.Broker {
+	case agent.BrokerMQTT:
+		opts, err = newGenericClientOptions(device, proxy)
 	default:
+		// Empty and "azure_iot_hub" - and, as before sc-139471, any other
+		// value a config written by an older install may hold: config mode
+		// refuses an unknown broker now, but a running endpoint keeps its
+		// connection.
 		opts, err = newAzureIotHubClientOptions(azureIotHubDevice{
 			DeviceId:        device.DeviceId,
 			Host:            device.AzureIotHubHost,
