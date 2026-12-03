@@ -38,6 +38,18 @@ go test -coverprofile=coverage.out ./... && go tool cover -html=coverage.out
 
 The end-to-end suite is `.github/workflows/e2e.yml` (manual dispatch only, `-f os=all|<runner>`, concurrency group `e2e` with one queued run: never dispatch while another is pending). The merge gate is the hermetic jobs (every `hermetic-*` job, `test-hermetic`, `test-config-response-cap`, `e2e-go`); the `live-*` jobs are a `continue-on-error` smoke against the real hub and engine whose red is read against the known engine-side signatures (hub daily quota, expired token, 408, transient 404) before the branch (sc-126320). It is split into scenario-scoped jobs that each start from a fresh install via `.github/actions/e2e-setup` (sc-126317); `test/workflowlint` pins the job list, caps each at 40 steps, and refuses platform conditions in the workflow: platform differences live inside the composite actions (`it-script` runs a helper as the privileged user on every platform) and scenario commands come from `.github/workflows/e2e-commands.json` by scenario name (sc-126318). The Go packages under `test/` are the integration tests and run under plain `go test ./...`.
 
+## Keeping the README current
+
+`README.md` is the operator's reference: it must describe how to configure and run the agent as the code on `main` behaves, so a reader never has to read the source to install, configure or connect it. Any change that adds, removes or changes something an operator configures or observes updates the README **in the same PR**, checked against the code (copy names, defaults, ranges and messages from it; never from memory). The places to touch:
+
+- **A flag** (install, `--update`, `--uninstall`, `--diagnostic`): "Installation" → "Configuration Options", its example command when relevant, and the feature's own section.
+- **A `config.json` key or config-response field**: step 3's table in "Connecting Agent Smith to your workflow or server" (whether install checks it, what it means, whether it is taken from the endpoint or the flags), and "Or: your own MQTT broker" for a broker setting. A credential also goes in `agent.SecretConfigKeys`, and the README says it is masked.
+- **The install or connection path, or a wire format**: the matching step of "Connecting Agent Smith to your workflow or server" (config request, config response, after install, command message, postback, the minimal config endpoint and its sample code).
+- **What the agent connects to or how it works**: the overview - the intro, "Prerequisites", "Features" and "How It Works" - as well as `AGENTS.md`'s overview.
+- **A twin setting**: "Runtime Settings from the Device Twin" and step 3's table note on what the twin can change. **A diagnostic check**: the check table under "Scripting the diagnostic". **An e2e job**: the job and gate lists under the e2e sections.
+
+A feature section that says how something is configured links to where the reader sets it, and every rule the code is stricter or looser about than a reader would guess is spelled out. The architecture notes in this file are for contributors and do not replace the README; `AGENTS.md` is the same overview for other agents and is kept in step with it.
+
 ## Development Dependencies
 
 Required tools:

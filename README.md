@@ -14,7 +14,7 @@ Agent Smith runs as a system service on Windows, Linux, and macOS. Installation 
 ### Prerequisites
 
 - A Rewst organization ID
-- Configuration URL and secret from your Rewst platform (or your own endpoint: see "Connecting Agent Smith to your workflow or server")
+- Configuration URL and secret from your Rewst platform (or your own endpoint, with your own Azure IoT Hub or MQTT broker: see "Connecting Agent Smith to your workflow or server")
 - Administrative/root privileges for service installation
 
 ### Basic Installation
@@ -43,8 +43,8 @@ rewst_agent_config.win.exe --org-id YOUR_ORG_ID --config-url CONFIG_URL --config
 - `--release-channel`: the auto-update channel, `stable` (default: full releases only) or `beta` (pre-releases too; see "Release channels" under "Verified, Version-Gated Auto-Updates"). On `--update` the saved channel is kept unless the flag is given.
 - `--update-window`: the local time of day an auto-update may restart the agent, `HH:MM-HH:MM` (it may cross midnight, e.g. `22:00-04:00`); empty, the default, means any time. See "Auto-Update Maintenance Window". On `--update` the saved window is kept unless the flag is given, and `--update-window ""` clears it.
 - `--mqtt-qos`: MQTT subscription QoS level (`0` = at-most-once, `1` = at-least-once). Defaults to `1` when omitted. Azure IoT Hub does not support QoS 2.
-- `--health-report-interval-seconds`: how often a changed fleet-health object is re-published to the device twin (default `60`; see "Fleet Health in the Device Twin").
-- `--command-heartbeat-seconds`: how often a running command's progress is published to the device twin (default `30`; see "Progress heartbeats for running commands").
+- `--health-report-interval-seconds`: how often a changed fleet-health object is re-published to the device twin (default `60`; see "Fleet Health in the Device Twin"). IoT Hub only: with your own MQTT broker there is no twin and only `health.json` is kept.
+- `--command-heartbeat-seconds`: how often a running command's progress is published to the device twin (default `30`; see "Progress heartbeats for running commands"). IoT Hub only, like the health interval.
 - `--update-verify-seconds`: how long an auto-update waits for the new release to subscribe before it reinstalls the previous one (default `300`; see "Rolling back a failed update").
 - `--proxy-url`: an HTTP proxy every outbound connection goes through, e.g. `http://user:pass@proxy:3128` (default: `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` from the environment; on `--update` an empty value removes a saved one; see "Connecting Through an Outbound Proxy").
 
@@ -846,14 +846,14 @@ Directory Cannot Be Removed" below).
 ## Features
 
 - **Cross-platform**: Runs on Windows, Linux, and macOS
-- **Secure**: Uses Azure IoT Hub MQTT for encrypted communication
+- **Secure**: MQTT over TLS to Azure IoT Hub or to your own MQTT broker, and HTTPS for results
 - **Extensible**: Plugin system for custom notifications and integrations
 - **Reliable**: Automatic reconnection and error handling
 - **Lightweight**: Minimal resource footprint
 
 ## How It Works
 
-1. Agent connects to your Rewst organization via Azure IoT Hub MQTT
+1. Agent connects over MQTT to Azure IoT Hub, or to an MQTT broker you run (see "Or: your own MQTT broker")
 2. Receives command execution requests from Rewst workflows
 3. Executes commands using PowerShell (Windows) or Bash (Unix/Linux/macOS)
 4. Returns results back to the Rewst platform

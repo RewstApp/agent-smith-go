@@ -2,9 +2,13 @@
 
 This document provides technical details about Agent Smith's architecture and client system deployment. For installation instructions and user guides, see [README.md](README.md).
 
+## Keeping the docs current (for agents changing this repository)
+
+`README.md` is the operator's reference and must describe how to configure and run the agent as the code on `main` behaves. A change that adds, removes or changes a flag, a `config.json` key or config-response field, an install or connection step, a wire format, a device-twin setting, a diagnostic check or what the agent connects to updates the README in the same change, checked against the code rather than memory: the "Configuration Options" flag list, the steps of "Connecting Agent Smith to your workflow or server" (including "Or: your own MQTT broker" and the minimal config endpoint), the overview ("Prerequisites", "Features", "How It Works"), and the feature's own section. This document's overview is kept in step with it. `CLAUDE.md`'s "Keeping the README current" lists where each kind of change goes.
+
 ## Overview
 
-Agent Smith is a lightweight, cross-platform agent that enables remote command execution through Rewst workflows. Each agent connects to Azure IoT Hub via MQTT, receives commands from the Rewst platform, executes them locally, and returns results.
+Agent Smith is a lightweight, cross-platform agent that enables remote command execution through Rewst workflows. Each agent connects over MQTT to its command gateway - Azure IoT Hub by default, or any MQTT 3.1.1 broker you run (`"broker": "mqtt"`, sc-139471) - receives commands, executes them locally, and posts the results back over HTTPS.
 
 ## Agent Architecture
 
@@ -19,13 +23,13 @@ Agent Smith is a lightweight, cross-platform agent that enables remote command e
 ### Communication Flow
 
 ```
-Rewst Platform → Azure IoT Hub (MQTT) → Agent Smith → Local System
-      ↑                                                        ↓
-Results ← HTTP Webhook ← Agent Smith ← Command Execution
+Rewst Platform → Azure IoT Hub or your MQTT broker → Agent Smith → Local System
+      ↑                                                                  ↓
+Results ← HTTPS postback ← Agent Smith ← Command Execution
 ```
 
-1. **Connection**: Agent establishes secure MQTT connection to Azure IoT Hub
-2. **Message Reception**: Receives JSON commands on topic `devices/{device_id}/messages/devicebound/#`
+1. **Connection**: Agent establishes a TLS MQTT connection to IoT Hub (8883, falling back to WebSocket on 443) or to the broker `mqtt_broker_url` names
+2. **Message Reception**: Receives JSON commands on `devices/{device_id}/messages/devicebound/#` (IoT Hub) or `mqtt_command_topic` (default `agents/{device_id}/commands`)
 3. **Command Execution**: Runs commands using appropriate interpreter (PowerShell/Bash)
 4. **Result Posting**: Sends execution results back via HTTP webhook to Rewst platform
 5. **Reconnection**: Automatic reconnection with exponential backoff on connection loss
@@ -52,7 +56,7 @@ Agent Smith deploys differently based on the operating system, with organization
 **Installation Paths** (`internal/agent/installation_linux.go:11-57`):
 - **Program Directory**: `/usr/local/bin/rewst_remote_agent/{ORG_ID}/`
 - **Data Directory**: `/etc/rewst_remote_agent/{ORG_ID}/`
-- **Scripts Directory**: `/tmp/rewst_remote_agent/scripts/{ORG_ID}/`
+- **Scripts Directory**: `/etc/rewst_remote_agent/{ORG_ID}/scripts/` (the data directory's `scripts`, `0700`)
 
 **Key Files**:
 - **Executable**: `agent_smith.linux.bin` in Program Directory
@@ -65,7 +69,7 @@ Agent Smith deploys differently based on the operating system, with organization
 **Installation Paths** (`internal/agent/installation_darwin.go:11-57`):
 - **Program Directory**: `/usr/local/bin/rewst_remote_agent/{ORG_ID}/`
 - **Data Directory**: `/Library/Application Support/rewst_remote_agent/{ORG_ID}/`
-- **Scripts Directory**: `/tmp/rewst_remote_agent/scripts/{ORG_ID}/`
+- **Scripts Directory**: `/Library/Application Support/rewst_remote_agent/{ORG_ID}/scripts/` (the data directory's `scripts`, `0700`)
 
 **Key Files**:
 - **Executable**: `agent_smith.mac-os.bin` in Program Directory
@@ -75,17 +79,17 @@ Agent Smith deploys differently based on the operating system, with organization
 
 ## Configuration Structure
 
-The agent uses a JSON configuration file containing:
+The agent uses a JSON configuration file (`config.json`, `0600`) containing, among others:
 
 ```json
 {
   "device_id": "unique-device-identifier",
   "rewst_org_id": "organization-id",
   "rewst_engine_host": "engine.rewst.io",
+  "broker": "",
   "shared_access_key": "azure-iot-hub-key",
   "azure_iot_hub_host": "hub.azure-devices.net",
-  "broker": "mqtt-broker-url",
-  "logging_level": "info|warn|error|off",
+  "logging_level": "info|warn|error|debug|off",
   "syslog": true|false,
   "plugins": [
     {
@@ -95,6 +99,8 @@ The agent uses a JSON configuration file containing:
   ]
 }
 ```
+
+`broker` selects the gateway: empty or `"azure_iot_hub"` uses `shared_access_key` and `azure_iot_hub_host`; `"mqtt"` uses `mqtt_broker_url`, `mqtt_username`/`mqtt_password` and/or `mqtt_client_cert_pem`/`mqtt_client_key_pem`, `mqtt_ca_pem` and `mqtt_command_topic` instead. The full list of keys - which the config endpoint supplies, which the install flags set, and which the device twin can change - is step 3 of the README's "Connecting Agent Smith to your workflow or server".
 
 ## System Information Collection
 
@@ -151,9 +157,9 @@ Plugins are standalone executables deployed alongside the agent:
 
 Commands execute using platform-appropriate interpreters (`internal/interpreter/common.go:109-121`):
 
-- **Windows**: PowerShell (default) or override to Bash
-- **Linux/macOS**: Bash (default) or override to PowerShell
-- **Override**: `interpreter_override` field in command messages
+- **Windows**: Windows PowerShell (`powershell.exe`) by default
+- **Linux/macOS**: Bash by default
+- **Override**: `"interpreter_override": "pwsh"` (case-insensitive) runs the script with PowerShell 7 on any platform; any other value selects the default
 
 ### Execution Flow
 
@@ -167,7 +173,7 @@ Commands execute using platform-appropriate interpreters (`internal/interpreter/
 
 - **Isolation**: Commands run in separate process contexts
 - **Logging**: All command execution logged for audit
-- **Authentication**: MQTT connection secured with Azure IoT Hub keys
+- **Authentication**: MQTT connection authenticated with IoT Hub's SAS token, or a generic broker's username and password and/or client certificate
 - **Transport**: Encrypted MQTT and HTTPS communication
 
 ## Service Management
@@ -184,10 +190,10 @@ Services run with appropriate system privileges to enable comprehensive system m
 
 ### Logging System
 
-- **Structured Logging**: JSON-formatted log entries with contextual information
-- **Log Levels**: Configurable verbosity (info, warn, error, off)
-- **Multiple Outputs**: File-based logging with optional syslog integration
-- **Rotation**: Platform-specific log rotation policies
+- **Structured Logging**: hclog text lines with key=value context
+- **Log Levels**: Configurable verbosity (info, warn, error, debug, off)
+- **Multiple Outputs**: File-based logging with optional forwarding to syslog or the Windows event log
+- **Rotation**: In-process, at `log_max_bytes` (10 MiB) keeping `log_max_files` (5) copies, optionally gzipped (`log_compress`)
 
 ### Status Reporting
 
@@ -198,10 +204,16 @@ Services run with appropriate system privileges to enable comprehensive system m
 
 ## Operational Modes
 
-For detailed installation and usage instructions, refer to the [README.md](README.md). The agent supports three operational modes:
+For detailed installation and usage instructions, refer to the [README.md](README.md). The agent supports five operational modes:
 
 ### Installation Mode
-Creates service installation and generates device configuration from Rewst platform.
+Fetches the device configuration from the config endpoint (`--config-url`, `--config-secret`, `--org-id`), writes `config.json` and installs and starts the service.
+
+### Update Mode
+`--update --org-id`: replaces the installed executable with this one and applies the given flags to `config.json`, keeping everything else; the auto-updater runs it too.
+
+### Diagnostic Mode
+`--diagnostic`: an interactive menu of checks, or `--bundle` for a redacted support zip and `--json` for a machine-readable report.
 
 ### Service Mode  
 Main operational mode as system service that connects to MQTT and processes commands with automatic reconnection.
