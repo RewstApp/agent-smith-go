@@ -207,6 +207,9 @@ func runUpdate(params *updateContext) {
 	if params.ProxyURLProvided {
 		device.ProxyURL = params.ProxyURL
 	}
+	if params.PostbackURLProvided {
+		device.PostbackURL = params.PostbackURL
+	}
 	if params.ReleaseChannelProvided {
 		device.ReleaseChannel = params.ReleaseChannel
 	}

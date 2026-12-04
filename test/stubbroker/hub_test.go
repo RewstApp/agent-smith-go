@@ -808,3 +808,45 @@ func TestFixture_GenericModeChecksTheLoginAndUsesItsTopic(t *testing.T) {
 	}
 	again.Disconnect(100)
 }
+
+// The engine takes postbacks on its extra path too (sc-139472) and records
+// the path each arrived on, so a scenario can tell a postback_url template
+// was followed.
+func TestFixture_PostbackOnTheExtraPathRecordsItsPath(t *testing.T) {
+	_, engineURL, postbackBase, clientTLS, _ := startFixture(t)
+	hc := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: clientTLS},
+		Timeout:   5 * time.Second,
+	}
+	for _, path := range []string{"/results/custom-1", "/webhooks/custom/action/rewst-1"} {
+		resp, err := hc.Post(
+			postbackBase+path,
+			"application/json",
+			strings.NewReader(`{"result":{}}`),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s answered %d", path, resp.StatusCode)
+		}
+	}
+	resp, err := http.Get(engineURL + "/_control/postbacks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var all []postback
+	if err := json.NewDecoder(resp.Body).Decode(&all); err != nil {
+		t.Fatal(err)
+	}
+	paths := map[string]string{}
+	for _, p := range all {
+		paths[p.PostID] = p.Path
+	}
+	if paths["custom-1"] != "/results/custom-1" ||
+		paths["rewst-1"] != "/webhooks/custom/action/rewst-1" {
+		t.Errorf("recorded %v", paths)
+	}
+}

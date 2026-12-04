@@ -371,6 +371,13 @@ func redactConfig(raw []byte) ([]byte, []string, error) {
 		}
 		doc[key] = utils.RedactURL(raw)
 	}
+	// The postback_url template (sc-139472) is masked keeping its {post_id}.
+	if raw, ok := doc["postback_url"].(string); ok && strings.TrimSpace(raw) != "" {
+		if secret := agent.PostbackURLSecret(raw); secret != "" {
+			secrets = append(secrets, secret)
+		}
+		doc["postback_url"] = agent.RedactPostbackURL(raw)
+	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return nil, nil, err

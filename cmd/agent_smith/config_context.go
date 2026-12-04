@@ -278,6 +278,11 @@ type configContext struct {
 	UpdateWindow string
 	// LogCompress gzips rotated log copies (sc-132996), saved as log_compress.
 	LogCompress bool
+	// PostbackURL is the results URL template saved as postback_url
+	// (sc-139472) when PostbackURLProvided; otherwise the config endpoint's
+	// value, if any, is kept.
+	PostbackURL         string
+	PostbackURLProvided bool
 
 	// ConfigMaxAttempts and ConfigBaseRetryBackoffSeconds bound the retry of the
 	// install-time config fetch on a transient endpoint answer (sc-118306).
@@ -341,6 +346,7 @@ func newConfigFlagSet(params *configContext) *flag.FlagSet {
 	fs.IntVar(&params.MqttQos, "mqtt-qos", -1, "MQTT subscription QoS level (0 or 1)")
 	bindTuningFlags(fs, &params.Tuning)
 	bindProxyFlag(fs, &params.ProxyURL)
+	bindPostbackURLFlag(fs, &params.PostbackURL)
 	bindReleaseChannelFlag(fs, &params.ReleaseChannel, agent.ReleaseChannelStable)
 	bindUpdateWindowFlag(fs, &params.UpdateWindow)
 	bindLogCompressFlag(fs, &params.LogCompress)
@@ -377,6 +383,11 @@ func newConfigContext(
 	}
 
 	params.Tuning.captureProvided(fs)
+	params.PostbackURLProvided = flagProvided(fs, "postback-url")
+	params.PostbackURL = strings.TrimSpace(params.PostbackURL)
+	if err := agent.ValidatePostbackURL(params.PostbackURL); err != nil {
+		return nil, err
+	}
 
 	if params.OrgId == "" {
 		return nil, fmt.Errorf("missing org-id")
@@ -474,6 +485,20 @@ func bindLogCompressFlag(fs *flag.FlagSet, target *bool) {
 		false,
 		"Gzip each rotated agent log copy (rewst_agent.log.N.gz); "+
 			"on --update, --log-compress=false turns it off and leaving it out keeps the saved value",
+	)
+}
+
+// bindPostbackURLFlag registers --postback-url, shared by config and update
+// modes (sc-139472).
+func bindPostbackURLFlag(fs *flag.FlagSet, target *string) {
+	fs.StringVar(
+		target,
+		"postback-url",
+		"",
+		"https:// URL with one {post_id} the command results are posted to, e.g. "+
+			"https://results.example.com/agent-smith/{post_id} (default: "+
+			"https://{rewst_engine_host}/webhooks/custom/action/{post_id}); "+
+			"on --update an empty value restores the default",
 	)
 }
 

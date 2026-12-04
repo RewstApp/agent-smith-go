@@ -29,6 +29,10 @@ type Device struct {
 	DeviceId        string `json:"device_id"`
 	RewstOrgId      string `json:"rewst_org_id"`
 	RewstEngineHost string `json:"rewst_engine_host"`
+	// PostbackURL is an https:// template with one {post_id} the results are
+	// posted to instead of Rewst's /webhooks/custom/action/ path on
+	// RewstEngineHost (sc-139472); empty keeps that default. See ResultURL.
+	PostbackURL     string `json:"postback_url,omitempty"`
 	SharedAccessKey string `json:"shared_access_key"`
 	AzureIotHubHost string `json:"azure_iot_hub_host"`
 	// Broker selects the command gateway: empty or BrokerAzureIotHub for
@@ -312,6 +316,7 @@ func (d Device) Redacted() Device {
 	d.ProxyURL = utils.RedactURL(d.ProxyURL)
 	// A broker URL may carry user:password@, which paho would log in with.
 	d.MqttBrokerURL = utils.RedactURL(d.MqttBrokerURL)
+	d.PostbackURL = RedactPostbackURL(d.PostbackURL)
 	return d
 }
 
