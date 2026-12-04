@@ -683,10 +683,12 @@ func okOrFailed(ok bool) string {
 
 // ── Check 3b: Engine connectivity ──
 
-// enginePingPath is the postback path the engine check sends a HEAD to: a
-// post id no workflow issues, so the engine answers (a 4xx is expected) and
-// records nothing.
-const enginePingPath = "/webhooks/custom/action/diagnostic"
+// enginePingID is the post id the engine check sends a HEAD for: one no
+// workflow issues, so the engine answers (a 4xx is expected) and records
+// nothing. Its URL is the postback URL the agent would build for it - Rewst's
+// /webhooks/custom/action/diagnostic on rewst_engine_host, or the
+// postback_url template's (sc-139472).
+const enginePingID = "diagnostic"
 
 // runEngineTestWith checks the agent can reach rewst_engine_host, where every
 // command result is posted back (sc-132998): a hub-only firewall rule lets the
@@ -706,13 +708,25 @@ func runEngineTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 		dprintln("    Ensure the agent has been configured and config.json exists.")
 		return
 	}
-	if strings.TrimSpace(target.Device.RewstEngineHost) == "" {
-		printResult(checkEngineConfigured, false, "Rewst engine host not configured")
+	if strings.TrimSpace(target.Device.RewstEngineHost) == "" &&
+		strings.TrimSpace(target.Device.PostbackURL) == "" {
+		printResult(
+			checkEngineConfigured,
+			false,
+			"Neither rewst_engine_host nor postback_url is configured",
+		)
+		return
+	}
+	if _, err := target.Device.ResultURL(enginePingID); err != nil {
+		printResult(checkEngineConfigured, false, fmt.Sprintf(
+			"The postback URL cannot be built (the service ignores it and posts to rewst_engine_host): %v",
+			err,
+		))
 		return
 	}
 
-	dprintf("    Host: %s\n", target.Device.RewstEngineHost)
 	r := checkEngine(*target.Device, dialer)
+	dprintf("    Host: %s\n", r.hostPort)
 	dprintf("    Proxy: %s\n", r.proxyLine())
 	if r.proxyErr != nil {
 		printResult(
@@ -812,15 +826,19 @@ func (r engineResult) proxyLine() string {
 // path the agent would use. rewst_engine_host may carry a port (the e2e
 // fixture serves on 8443); the agent's own postback URL is https on it.
 func checkEngine(device agent.Device, dialer tlsDialer) engineResult {
-	r := engineResult{host: strings.TrimSpace(device.RewstEngineHost)}
-	r.hostPort = r.host
+	// The URL the agent would post a result for enginePingID to; the caller
+	// has checked it builds. Its host and port are what the handshakes test,
+	// and it is shown with any credentials masked.
+	pingURL, _ := device.ResultURL(enginePingID)
+	r := engineResult{pingURL: agent.RedactPostbackURL(pingURL)}
 	port := "443"
-	if h, p, err := net.SplitHostPort(r.host); err == nil {
-		r.host, port = h, p
-	} else {
-		r.hostPort = net.JoinHostPort(r.host, port)
+	if u, err := url.Parse(pingURL); err == nil {
+		r.host = u.Hostname()
+		if u.Port() != "" {
+			port = u.Port()
+		}
 	}
-	r.pingURL = "https://" + device.RewstEngineHost + enginePingPath
+	r.hostPort = net.JoinHostPort(r.host, port)
 
 	explicit := strings.TrimSpace(device.ProxyURL)
 	proxy, err := utils.ResolveProxy(explicit)
@@ -829,7 +847,7 @@ func checkEngine(device agent.Device, dialer tlsDialer) engineResult {
 		explicit = ""
 		proxy, _ = utils.ResolveProxy("")
 	}
-	if target, err := url.Parse(r.pingURL); err == nil {
+	if target, err := url.Parse(pingURL); err == nil {
 		r.proxy = utils.ProxyFor(proxy, target)
 	}
 	if r.proxy != nil {
@@ -850,7 +868,7 @@ func checkEngine(device agent.Device, dialer tlsDialer) engineResult {
 		r.via = "through " + utils.DescribeProxy(r.proxy)
 	}
 	dprintf("    Testing HEAD %s %s... ", r.pingURL, r.via)
-	r.status, r.headErr = dialer.Head(r.proxy, r.pingURL)
+	r.status, r.headErr = dialer.Head(r.proxy, pingURL)
 	if r.headErr != nil {
 		dprintln("FAILED")
 	} else {

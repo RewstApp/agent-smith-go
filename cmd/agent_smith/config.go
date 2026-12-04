@@ -28,8 +28,13 @@ func validateConfiguration(device agent.Device) error {
 	if device.DeviceId == "" {
 		return fmt.Errorf("missing required field: device_id")
 	}
-	if device.RewstEngineHost == "" {
+	// The engine host is where results go unless postback_url names another
+	// place (sc-139472).
+	if device.RewstEngineHost == "" && device.PostbackURL == "" {
 		return fmt.Errorf("missing required field: rewst_engine_host")
+	}
+	if err := agent.ValidatePostbackURL(device.PostbackURL); err != nil {
+		return err
 	}
 	// IoT Hub's shared_access_key and azure_iot_hub_host, or a generic
 	// broker's URL, credential and TLS material (sc-139471).
@@ -77,6 +82,14 @@ func runConfig(params *configContext) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse response: %w", err)
 	}
+
+	// --postback-url wins over a postback_url the endpoint sent, before the
+	// configuration is checked: it may be what makes rewst_engine_host
+	// optional (sc-139472).
+	if params.PostbackURLProvided {
+		response.Configuration.PostbackURL = params.PostbackURL
+	}
+	response.Configuration.PostbackURL = strings.TrimSpace(response.Configuration.PostbackURL)
 
 	if err := validateConfiguration(response.Configuration); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)

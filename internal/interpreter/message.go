@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/RewstApp/agent-smith-go/internal/agent"
 	"github.com/RewstApp/agent-smith-go/internal/utils"
@@ -74,12 +73,11 @@ func (msg *Message) CreatePostbackRequest(
 	device agent.Device,
 	body io.Reader,
 ) (*http.Request, error) {
-	// Create a postback url
-	postBackUrl := fmt.Sprintf(
-		"https://%s/webhooks/custom/action/%s",
-		device.RewstEngineHost,
-		strings.ReplaceAll(msg.PostId, ":", "/"),
-	)
+	// Rewst's default, or the postback_url template (sc-139472).
+	postBackUrl, err := device.ResultURL(msg.PostId)
+	if err != nil {
+		return nil, err
+	}
 
 	// Create an http request
 	req, err := utils.NewRequestWithContext(ctx, "POST", postBackUrl, body)

@@ -169,6 +169,27 @@ func validUpdateWindow(saved string, logger hclog.Logger) string {
 	return w.String()
 }
 
+// validPostbackURL returns the saved postback_url template, or empty - the
+// default, Rewst's path on rewst_engine_host - with one Error when it is not
+// a valid template (sc-139472): a template that cannot build a URL would
+// otherwise fail every postback. A valid one is named once, credentials
+// masked, so where results go is in the log.
+func validPostbackURL(saved string, logger hclog.Logger) string {
+	saved = strings.TrimSpace(saved)
+	if err := agent.ValidatePostbackURL(saved); err != nil {
+		logger.Error(
+			"Ignoring the configured postback_url; posting results to rewst_engine_host",
+			"error", err,
+		)
+		return ""
+	}
+	if saved != "" {
+		logger.Info("Command results are posted to postback_url", "postback_url",
+			agent.RedactPostbackURL(saved))
+	}
+	return saved
+}
+
 // loadLog opens the agent's log file for appending through a size-bounded
 // rotating writer. The log used to be a bare append-only *os.File that nothing
 // ever rotated, truncated or swept, so on a long-lived endpoint it grew for the
@@ -306,6 +327,7 @@ func (svc *serviceContext) Execute(
 	// place an invalid saved value is handled.
 	device.ReleaseChannel = validReleaseChannel(device.ReleaseChannel, logger)
 	device.UpdateWindow = validUpdateWindow(device.UpdateWindow, logger)
+	device.PostbackURL = validPostbackURL(device.PostbackURL, logger)
 	device.ProxyURL = strings.TrimSpace(device.ProxyURL)
 	proxy, err := device.Proxy()
 	if err != nil {

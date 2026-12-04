@@ -552,7 +552,7 @@ func TestRunEngineTest_NoConfigAndEmptyHost(t *testing.T) {
 	out := sections.String()
 	for _, want := range []string{
 		"[FAIL] No config loaded - cannot determine the engine host",
-		"[FAIL] Rewst engine host not configured",
+		"[FAIL] Neither rewst_engine_host nor postback_url is configured",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
