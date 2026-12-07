@@ -61,11 +61,12 @@ jobs:
 
       - name: Setup python packages
         if: ${{ !inputs.cache || steps.cache-build.outputs.cache-hit != 'true' }}
-        run: |
-          pip install pipx
-          pipx ensurepath
-          pipx install commitizen
-          pipx upgrade commitizen
+        # commitizen goes into the Python setup-python provides, whose scripts
+        # directory is on PATH, so cz is found the same way. pipx 1.19.3 broke
+        # this step on Ubuntu ("Cannot write the shared pip path") and macOS
+        # ("cannot trust the Python interpreter"), sc-143606, and pipx adds
+        # nothing on a throwaway runner.
+        run: pip install commitizen
 
       - name: Build binary
         if: ${{ !inputs.cache || steps.cache-build.outputs.cache-hit != 'true' }}
