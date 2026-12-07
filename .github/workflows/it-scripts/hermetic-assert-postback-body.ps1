@@ -6,8 +6,10 @@
 # TIMEOUT_SECONDS pass. FIELDS is one "name=value" per line, each compared
 # with the body's top-level field as text ("True"/"False" for booleans, as
 # hermetic-assert-twin reads them). Only the named fields are printed: a
-# body's output can run to the output ceiling. Env: ENGINE_URL, POST_ID,
-# FIELDS, TIMEOUT_SECONDS.
+# body's output can run to the output ceiling. POSTBACK_PATH, when set, is
+# the request path the postback must have arrived on (sc-139472: a
+# postback_url template). Env: ENGINE_URL, POST_ID, FIELDS, TIMEOUT_SECONDS,
+# POSTBACK_PATH.
 $deadline = (Get-Date).AddSeconds([int]$env:TIMEOUT_SECONDS)
 $entry = $null
 $lastError = ''
@@ -30,6 +32,12 @@ if (-not $entry) {
   exit 1
 }
 $failures = @()
+if ($env:POSTBACK_PATH) {
+  Write-Output "$($env:POST_ID) arrived on '$($entry.path)'"
+  if ($entry.path -ne $env:POSTBACK_PATH) {
+    $failures += "the postback arrived on '$($entry.path)', expected '$($env:POSTBACK_PATH)'"
+  }
+}
 foreach ($line in ($env:FIELDS -split "`n")) {
   $line = $line.Trim()
   if (-not $line) { continue }

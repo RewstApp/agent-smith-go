@@ -116,6 +116,9 @@ type postback struct {
 	PostID     string          `json:"post_id"`
 	Body       json.RawMessage `json:"body"`
 	ReceivedAt time.Time       `json:"received_at"`
+	// Path is the request path the postback arrived on, so a scenario can
+	// assert a postback_url template was followed (sc-139472).
+	Path string `json:"path"`
 }
 
 // hub is the shared state behind the broker and the engine.
@@ -131,8 +134,12 @@ type hub struct {
 	genericUser     string
 	genericPassword string
 	genericTopic    string
-	postbacks       map[string]*postback
-	waiters         map[string]chan *postback
+	// extraPostbackPath is a second prefix the engine takes postbacks on,
+	// beside Rewst's, for an agent installed with a postback_url template
+	// (sc-139472); empty serves Rewst's alone.
+	extraPostbackPath string
+	postbacks         map[string]*postback
+	waiters           map[string]chan *postback
 	// postbackBase is what the engine puts in $post_url for PowerShell
 	// commands, e.g. https://127.0.0.1:8443.
 	postbackBase  string
@@ -150,17 +157,21 @@ type hub struct {
 	attemptsAt map[string][]time.Time
 }
 
+// rewstPostbackPath is the postback path the agent uses by default.
+const rewstPostbackPath = "/webhooks/custom/action/"
+
 func newHub(postbackBase string, engineTimeout time.Duration) *hub {
 	return &hub{
-		devices:         map[string]*deviceState{},
-		postbacks:       map[string]*postback{},
-		waiters:         map[string]chan *postback{},
-		postbackBase:    postbackBase,
-		engineTimeout:   engineTimeout,
-		responseScripts: map[string][]int{},
-		attempts:        map[string]int{},
-		retryAfter:      map[string]int{},
-		attemptsAt:      map[string][]time.Time{},
+		extraPostbackPath: "/results/",
+		devices:           map[string]*deviceState{},
+		postbacks:         map[string]*postback{},
+		waiters:           map[string]chan *postback{},
+		postbackBase:      postbackBase,
+		engineTimeout:     engineTimeout,
+		responseScripts:   map[string][]int{},
+		attempts:          map[string]int{},
+		retryAfter:        map[string]int{},
+		attemptsAt:        map[string][]time.Time{},
 	}
 }
 
@@ -596,13 +607,13 @@ func (h *hub) handleGenericPassword(w http.ResponseWriter, r *http.Request) {
 
 // recordPostback stores the first result for a post_id and reports whether it
 // was the first. Waiters blocked in the trigger are released.
-func (h *hub) recordPostback(postID string, body json.RawMessage) bool {
+func (h *hub) recordPostback(postID string, body json.RawMessage, path string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, dup := h.postbacks[postID]; dup {
 		return false
 	}
-	p := &postback{PostID: postID, Body: body, ReceivedAt: time.Now()}
+	p := &postback{PostID: postID, Body: body, ReceivedAt: time.Now(), Path: path}
 	h.postbacks[postID] = p
 	if ch, ok := h.waiters[postID]; ok {
 		ch <- p
@@ -711,7 +722,10 @@ func (h *hub) engineMux() http.Handler {
 
 func (h *hub) postbackMux() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/webhooks/custom/action/", h.handlePostback)
+	mux.HandleFunc(rewstPostbackPath, h.handlePostback)
+	if h.extraPostbackPath != "" && h.extraPostbackPath != rewstPostbackPath {
+		mux.HandleFunc(h.extraPostbackPath, h.handlePostback)
+	}
 	return mux
 }
 
@@ -777,9 +791,13 @@ func (h *hub) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handlePostback is the agent's /webhooks/custom/action/{post_id}.
+// handlePostback is the agent's /webhooks/custom/action/{post_id}, or the
+// extra path's {post_id} (sc-139472).
 func (h *hub) handlePostback(w http.ResponseWriter, r *http.Request) {
-	postID := strings.TrimPrefix(r.URL.Path, "/webhooks/custom/action/")
+	postID := strings.TrimPrefix(r.URL.Path, rewstPostbackPath)
+	if h.extraPostbackPath != "" && strings.HasPrefix(r.URL.Path, h.extraPostbackPath) {
+		postID = strings.TrimPrefix(r.URL.Path, h.extraPostbackPath)
+	}
 	if r.Method == http.MethodHead {
 		// --diagnostic's engine check (sc-132998) proves the path is open
 		// with a HEAD; it is answered without recording a postback.
@@ -803,7 +821,7 @@ func (h *hub) handlePostback(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `{"error":"scripted %d"}`, status)
 		return
 	}
-	if !h.recordPostback(postID, body) {
+	if !h.recordPostback(postID, body, r.URL.EscapedPath()) {
 		log.Printf("engine: duplicate postback for %s -> 400 fulfilled", postID)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)

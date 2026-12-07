@@ -130,6 +130,12 @@ func main() {
 		"agents/{device_id}/commands",
 		"the command topic in generic mode; {device_id} is the client id",
 	)
+	postbackPath := flag.String(
+		"postback-path",
+		"/results/",
+		"a second path prefix the engine takes postbacks on, beside Rewst's "+
+			"/webhooks/custom/action/, for a postback_url template (sc-139472); empty disables",
+	)
 	proxyAuth := flag.String(
 		"proxy-auth",
 		"agent:s3cret-proxy",
@@ -198,6 +204,7 @@ func main() {
 		postbackBase = "https://" + hostPort(*host, *postbackListen)
 	}
 	h := newHub(postbackBase, *engineTimeout)
+	h.extraPostbackPath = *postbackPath
 	if *genericAuth != "" {
 		user, password, ok := strings.Cut(*genericAuth, ":")
 		if !ok || password == "" {

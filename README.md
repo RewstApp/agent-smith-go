@@ -46,6 +46,7 @@ rewst_agent_config.win.exe --org-id YOUR_ORG_ID --config-url CONFIG_URL --config
 - `--health-report-interval-seconds`: how often a changed fleet-health object is re-published to the device twin (default `60`; see "Fleet Health in the Device Twin"). IoT Hub only: with your own MQTT broker there is no twin and only `health.json` is kept.
 - `--command-heartbeat-seconds`: how often a running command's progress is published to the device twin (default `30`; see "Progress heartbeats for running commands"). IoT Hub only, like the health interval.
 - `--update-verify-seconds`: how long an auto-update waits for the new release to subscribe before it reinstalls the previous one (default `300`; see "Rolling back a failed update").
+- `--postback-url`: an `https://` URL with one `{post_id}` the command results are posted to, e.g. `https://results.example.com/agent-smith/{post_id}`, instead of `https://{rewst_engine_host}/webhooks/custom/action/{post_id}` (see step 6, "The result postback"). On `--update` it changes only when given, and `--postback-url ""` restores the default.
 - `--proxy-url`: an HTTP proxy every outbound connection goes through, e.g. `http://user:pass@proxy:3128` (default: `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` from the environment; on `--update` an empty value removes a saved one; see "Connecting Through an Outbound Proxy").
 
 Example with optional parameters:
@@ -287,7 +288,8 @@ Answer `200` with the configuration under one key:
 | Field | Checked at install | Meaning |
 |---|---|---|
 | `device_id` | required | the device identity the agent connects as (IoT Hub's, or a generic broker's client id) |
-| `rewst_engine_host` | required | the host the agent posts results to (step 6): a bare host name, optionally with a port (`engine.your.server:8443`), no scheme or path |
+| `rewst_engine_host` | required unless `postback_url` is set | the host the agent posts results to (step 6): a bare host name, optionally with a port (`engine.your.server:8443`), no scheme or path |
+| `postback_url` | checked when set | an `https://` template with one `{post_id}` the results are posted to instead (step 6, sc-139472); `--postback-url` at install wins over the endpoint's value |
 | `shared_access_key` | required for IoT Hub | the device's IoT Hub shared access key (base64; a malformed key passes the install and fails when the service starts) |
 | `azure_iot_hub_host` | required for IoT Hub | the IoT Hub host name |
 | `rewst_org_id` | not checked | **must equal `--org-id`**: it is never validated or compared, but the running service derives the scripts and updates directories, the `get_installation` answer and the `--update` helper's `--org-id` from it, so a mismatch splits the installation across two org ids and the agent never updates |
@@ -417,7 +419,7 @@ list clears, and a second cancel for it answers `not_found`.
 
 | | |
 |---|---|
-| URL | `https://{rewst_engine_host}/webhooks/custom/action/{post_id}`, with every `:` in `post_id` replaced by `/` (`my:run:42` → `.../action/my/run/42`) and nothing escaped. The scheme and the `/webhooks/custom/action/` path are fixed: serve that path, over HTTPS, with a certificate the host's system trust store accepts (a private CA works once it is installed there; the agent has no option of its own to trust one or to skip verification) |
+| URL | By default `https://{rewst_engine_host}/webhooks/custom/action/{post_id}`, with every `:` in `post_id` replaced by `/` (`my:run:42` → `.../action/my/run/42`) and nothing escaped. With `postback_url` set (sc-139472), that template instead: `{post_id}` replaced by the post id **path-escaped** (`my/run 42` → `my%2Frun%2042`; `:` is kept). Either way it is HTTPS, with a certificate the host's system trust store accepts (a private CA works once it is installed there; the agent has no option of its own to trust one or to skip verification) |
 | Method | `POST` |
 | `Content-Type` | `application/json` |
 | `x-rewst-agent-smith-version` | `MAJOR.MINOR.PATCH` |
@@ -435,6 +437,23 @@ list clears, and a second cancel for it answers `not_found`.
 | `interrupted` | when `true` | the agent stopped mid-command and reports it rather than re-running it |
 | `cancelled` | when `true` | a cancel request stopped it, running or before it started (see "Cancelling a command") |
 | `cancel_target`, `cancel_outcome` | on a cancel request's own result | the `post_id` it named and what it found |
+
+**Your own results URL.** `postback_url` is an `https://` URL with a host and
+exactly one `{post_id}`, in its path - for example
+`https://results.example.com/agent-smith/{post_id}`. Set it with
+`--postback-url` at install (it wins over a `postback_url` your config
+endpoint sends, which is kept otherwise), or with `--update --postback-url`
+later; `--update` changes it only when the flag is given, and
+`--postback-url ""` restores the default. Once it is set, `rewst_engine_host`
+is no longer required. It is not a device-twin setting. Install and
+`--update` refuse an invalid template; a `config.json` edited by hand into
+one is ignored at service start with one Error, and results go to
+`rewst_engine_host`. The URL is built in one place (`Device.ResultURL`) for
+the in-line postback, the spool (an entry spooled before a change is
+retried at the template in effect: entries keep the post id, not the URL)
+and `--diagnostic`'s engine check, which sends its `HEAD` to the template's
+URL for the post id `diagnostic`. A `user:password@` in it is masked in the
+log, the install's configuration line and the support bundle.
 
 How your engine's answer is read (`attemptPostback`):
 
@@ -756,7 +775,7 @@ are stable:
 | `hub.broker` | A generic MQTT broker only (sc-139471), instead of the three above: the connection `mqtt_broker_url` names, TLS checked against the system store and `mqtt_ca_pem` with the client certificate (**advisory**; `hub.transport` is the verdict) | `broker` (credentials masked), `transport`, `error` |
 | `engine.configured`, `engine.proxy_url` | As for the hub, for `rewst_engine_host` | |
 | `engine.direct`, `engine.proxy` | A TLS handshake to the engine host, directly and through the proxy (**advisory**) | `host`, and for the proxy `proxy`, `proxy_source` |
-| `engine.reachable` | A `HEAD` along the path the postback client would take gets any answer | `url`, `via`, `status` |
+| `engine.reachable` | A `HEAD` along the path the postback client would take gets any answer: the postback URL for the post id `diagnostic`, Rewst's path or the `postback_url` template's | `url` (credentials masked), `via`, `status` |
 | `engine.spool` | No result is waiting in the postback spool | `waiting`, `oldest_created_at` |
 | `scripts_dir.secure`, `scripts_dir.write`, `scripts_dir.read_back` | The scripts directory is hardened, writable and reads back | |
 | `data_dir.exists` | The agent's data directory exists | |

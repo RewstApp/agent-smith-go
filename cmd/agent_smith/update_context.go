@@ -27,6 +27,10 @@ type updateContext struct {
 	// value removes it (sc-129691).
 	ProxyURL         string
 	ProxyURLProvided bool
+	// PostbackURL replaces the saved postback_url when PostbackURLProvided;
+	// an empty value restores the default (sc-139472).
+	PostbackURL         string
+	PostbackURLProvided bool
 	// ReleaseChannel replaces the saved release_channel when
 	// ReleaseChannelProvided (sc-129692); absent, the saved one stays.
 	ReleaseChannel         string
@@ -91,6 +95,7 @@ func newUpdateFlagSet(params *updateContext) *flag.FlagSet {
 	fs.IntVar(&params.MqttQos, "mqtt-qos", -1, "MQTT subscription QoS level (0 or 1)")
 	bindTuningFlags(fs, &params.Tuning)
 	bindProxyFlag(fs, &params.ProxyURL)
+	bindPostbackURLFlag(fs, &params.PostbackURL)
 	bindReleaseChannelFlag(fs, &params.ReleaseChannel, "")
 	bindUpdateWindowFlag(fs, &params.UpdateWindow)
 	bindLogCompressFlag(fs, &params.LogCompress)
@@ -128,6 +133,11 @@ func newUpdateContext(
 
 	params.Tuning.captureProvided(fs)
 	params.ProxyURLProvided = flagProvided(fs, "proxy-url")
+	params.PostbackURLProvided = flagProvided(fs, "postback-url")
+	params.PostbackURL = strings.TrimSpace(params.PostbackURL)
+	if err := agent.ValidatePostbackURL(params.PostbackURL); err != nil {
+		return nil, err
+	}
 	params.ReleaseChannelProvided = flagProvided(fs, "release-channel")
 	if params.ReleaseChannelProvided {
 		if err := agent.ValidateReleaseChannel(params.ReleaseChannel); err != nil {

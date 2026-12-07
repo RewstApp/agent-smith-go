@@ -334,6 +334,58 @@ jobs:
             Postback throttled by the engine
             Postback spool flush paused: the engine asked to retry later
 
+      # ---- sc-139472: results posted to a postback_url template ----
+      # The engine takes postbacks on /results/ beside Rewst's path; an
+      # --update points the agent there, and the next command's result must
+      # arrive on the template's path with its post id substituted.
+      - name: Baseline "Subscribed to messages" before the postback_url update
+        id: bl_sub_postback_url
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Subscribed to messages"
+
+      - name: Point the results at a postback_url template with --update
+        timeout-minutes: 10
+        uses: ./.github/actions/run-agent
+        with:
+          binary: ${{ matrix.binary }}
+          args: --update --org-id ${{ vars.IT_ORG_ID }} --no-auto-updates --postback-url 'https://${{ steps.setup.outputs.engine_host }}/results/{post_id}'
+
+      - name: Wait for the agent to subscribe again after the update
+        timeout-minutes: 6
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Subscribed to messages
+          baseline_count: ${{ steps.bl_sub_postback_url.outputs.count }}
+          max_attempts: "60"
+          interval_seconds: "2"
+
+      - name: Enqueue a command whose result goes to the template
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          SCENARIO: quick
+          COUNT: 1
+          POST_ID_PREFIX: template
+
+      - name: Assert the result arrived on the template's path
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-postback-body
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          POST_ID: template-1
+          POSTBACK_PATH: /results/template-1
+          FIELDS: ""
+          TIMEOUT_SECONDS: "60"
+
       - name: Dump agent log on failure
         if: failure()
         uses: ./.github/actions/dump-agent-log
