@@ -207,7 +207,7 @@ Services run with appropriate system privileges to enable comprehensive system m
 For detailed installation and usage instructions, refer to the [README.md](README.md). The agent supports five operational modes:
 
 ### Installation Mode
-Fetches the device configuration from the config endpoint (`--config-url`, `--config-secret`, `--org-id`), writes `config.json` and installs and starts the service.
+Fetches the device configuration from the config endpoint (`--config-url`, `--config-secret`, `--org-id`) - or reads the same document from a file or stdin with `--config-json` - writes `config.json` and installs and starts the service.
 
 ### Update Mode
 `--update --org-id`: replaces the installed executable with this one and applies the given flags to `config.json`, keeping everything else; the auto-updater runs it too.

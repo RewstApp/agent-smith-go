@@ -59,19 +59,15 @@ func runConfig(params *configContext) error {
 		return fmt.Errorf("failed to read paths: %w", err)
 	}
 
-	// Fetch configuration
-	hostInfoBytes, err := json.MarshalIndent(pathsData.Tags, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to read host info: %w", err)
+	// The configuration document: read from --config-json (sc-139473), or
+	// fetched from the config endpoint. Both go through the same parse,
+	// validation, flag precedence and size bound below.
+	var bodyBytes []byte
+	if params.ConfigJSON != "" {
+		bodyBytes, err = readConfigJSON(params, logger)
+	} else {
+		bodyBytes, err = fetchConfiguration(params, pathsData, logger)
 	}
-
-	// Fetch, retrying a transient endpoint answer. The endpoint is a Rewst
-	// workflow behind the engine's front door and answers a fraction of requests
-	// with the engine's own ceiling (408), a gateway error (5xx) or a transient
-	// routing 404; a fresh attempt a few seconds later succeeds. Before
-	// sc-118306 the first such answer failed the install outright, and in the
-	// integration suite it was the largest single source of red runs.
-	bodyBytes, err := fetchConfigurationWithRetry(params, hostInfoBytes, logger)
 	if err != nil {
 		return err
 	}
@@ -439,6 +435,62 @@ func isTransientConfigStatus(status int, body []byte) bool {
 // transient failures, and returns the first successful body. A refusal, or the
 // last transient failure, is returned as-is with the attempt count appended so
 // an install log says what happened.
+// fetchConfiguration POSTs the host's information to the config endpoint
+// and returns its answer, retrying a transient one. The endpoint is a Rewst
+// workflow behind the engine's front door and answers a fraction of requests
+// with the engine's own ceiling (408), a gateway error (5xx) or a transient
+// routing 404; a fresh attempt a few seconds later succeeds. Before
+// sc-118306 the first such answer failed the install outright, and in the
+// integration suite it was the largest single source of red runs.
+func fetchConfiguration(
+	params *configContext,
+	pathsData *agent.PathsData,
+	logger hclog.Logger,
+) ([]byte, error) {
+	hostInfoBytes, err := json.MarshalIndent(pathsData.Tags, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("failed to read host info: %w", err)
+	}
+	return fetchConfigurationWithRetry(params, hostInfoBytes, logger)
+}
+
+// readConfigJSON reads the configuration document --config-json names
+// (sc-139473): a file, or stdin for "-", so a device key piped in never
+// touches the disk before the owner-only config file. It is bounded by
+// maxConfigResponseSize like the endpoint's answer, and the log names where
+// it came from - never its content, which runConfig logs only redacted.
+func readConfigJSON(params *configContext, logger hclog.Logger) ([]byte, error) {
+	source := "file " + params.ConfigJSON
+	var r io.Reader
+	if params.ConfigJSON == "-" {
+		source = "stdin"
+		r = params.stdin
+		if r == nil {
+			r = os.Stdin
+		}
+	} else {
+		f, err := os.Open(params.ConfigJSON)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read configuration from %s: %w", source, err)
+		}
+		defer func() { _ = f.Close() }()
+		r = f
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r, maxConfigResponseSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read configuration from %s: %w", source, err)
+	}
+	if int64(len(body)) > maxConfigResponseSize {
+		return nil, fmt.Errorf(
+			"configuration from %s exceeds maximum allowed size of %d bytes",
+			source, maxConfigResponseSize,
+		)
+	}
+	logger.Info("Read configuration", "source", source, "bytes", len(body))
+	return body, nil
+}
+
 func fetchConfigurationWithRetry(
 	params *configContext,
 	hostInfoBytes []byte,

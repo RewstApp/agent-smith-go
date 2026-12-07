@@ -255,9 +255,15 @@ func tuningPtr(value int) *int {
 }
 
 type configContext struct {
-	OrgId                string
-	ConfigUrl            string
-	ConfigSecret         string
+	OrgId        string
+	ConfigUrl    string
+	ConfigSecret string
+	// ConfigJSON installs from a configuration document - the config
+	// endpoint's response, {"configuration": {...}} - in this file, or on
+	// stdin for "-", instead of fetching one (sc-139473).
+	ConfigJSON string
+	// stdin replaces os.Stdin for --config-json -. Tests only.
+	stdin                io.Reader
 	LoggingLevel         string
 	UseSyslog            bool
 	DisableAgentPostback bool
@@ -316,6 +322,13 @@ func newConfigFlagSet(params *configContext) *flag.FlagSet {
 	fs.StringVar(&params.OrgId, "org-id", "", "Organization ID")
 	fs.StringVar(&params.ConfigUrl, "config-url", "", "Configuration URL")
 	fs.StringVar(&params.ConfigSecret, "config-secret", "", "Configuration Secret")
+	fs.StringVar(
+		&params.ConfigJSON,
+		"config-json",
+		"",
+		"Install from this configuration document ({\"configuration\": {...}}, what a config "+
+			"endpoint answers) instead of --config-url and --config-secret; - reads stdin",
+	)
 	fs.StringVar(
 		&params.LoggingLevel,
 		"logging-level",
@@ -397,12 +410,22 @@ func newConfigContext(
 		return nil, fmt.Errorf("invalid org-id")
 	}
 
-	if params.ConfigUrl == "" {
-		return nil, fmt.Errorf("missing config-url")
-	}
+	// A local configuration document (sc-139473) replaces the endpoint; the
+	// two together would leave which one wins to guesswork.
+	if params.ConfigJSON != "" {
+		if params.ConfigUrl != "" || params.ConfigSecret != "" {
+			return nil, fmt.Errorf(
+				"config-json replaces config-url and config-secret: give one or the other",
+			)
+		}
+	} else {
+		if params.ConfigUrl == "" {
+			return nil, fmt.Errorf("missing config-url")
+		}
 
-	if params.ConfigSecret == "" {
-		return nil, fmt.Errorf("missing config-secret")
+		if params.ConfigSecret == "" {
+			return nil, fmt.Errorf("missing config-secret")
+		}
 	}
 
 	if !allowedLoggingLevels[params.LoggingLevel] {

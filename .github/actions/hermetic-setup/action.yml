@@ -56,6 +56,15 @@ inputs:
       and azure_iot_hub_host, which a generic broker does not need.
     required: false
     default: "false"
+  config_json:
+    description: >-
+      "true" installs with --config-json from a file holding the
+      configuration document the stub config endpoint serves, instead of
+      pointing the install at the endpoint (sc-139473): the agent never
+      contacts a config endpoint. The document is read from the endpoint by
+      this action, so both paths install the same configuration.
+    required: false
+    default: "false"
   direct_mqtt:
     description: >-
       "refuse" makes the stub broker close direct MQTT connections on 8883
@@ -170,13 +179,27 @@ runs:
       with:
         mode: ok
 
+    - name: Save the configuration document for --config-json
+      if: inputs.config_json == 'true'
+      id: config_file
+      shell: pwsh
+      env:
+        RUNNER_TEMP_DIR: ${{ runner.temp }}
+        CONFIG_URL: ${{ steps.config.outputs.url }}
+        CONFIG_SECRET: ${{ inputs.config_secret }}
+      run: |
+        $resp = Invoke-WebRequest -Method Post -Uri $env:CONFIG_URL -Headers @{ 'x-rewst-secret' = $env:CONFIG_SECRET } -ContentType 'application/json' -Body '{}' -TimeoutSec 30
+        $path = Join-Path $env:RUNNER_TEMP_DIR 'agent-config.json'
+        Set-Content -Path $path -Value $resp.Content -NoNewline
+        "file=$path" >> $env:GITHUB_OUTPUT
+        Write-Output "installing from $path ($((Get-Item $path).Length) bytes) instead of $($env:CONFIG_URL)"
+
     - name: Install agent against the fixture
       uses: ./.github/actions/run-agent
       with:
         binary: ${{ inputs.binary }}
         args: >-
-          --config-url ${{ steps.config.outputs.url }}
-          --config-secret ${{ inputs.config_secret }}
+          ${{ inputs.config_json == 'true' && format('--config-json {0}', steps.config_file.outputs.file) || format('--config-url {0} --config-secret {1}', steps.config.outputs.url, inputs.config_secret) }}
           --org-id ${{ inputs.org_id }}
           --no-auto-updates
           --worker-count ${{ inputs.worker_count }}
