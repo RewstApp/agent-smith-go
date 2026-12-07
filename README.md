@@ -3051,6 +3051,7 @@ Every pull request to `main` runs:
 - **Lint** (`lint.yml`): golangci-lint, gosec included, on Windows, Linux and macOS.
 - **Security** (`security.yml`): govulncheck for `GOOS=linux`, `windows` and `darwin`. It also runs every Monday on `main`, so an advisory against code already shipped turns up without a pull request.
 - **Test** (`test.yml`) and **Coverage** (`coverage.yml`).
+- **CodeQL** (`Analyze (go)`, `Analyze (actions)`): GitHub's default code-scanning setup, configured in the repository settings rather than in `.github/`.
 
 Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for the Go modules (including the tools `go.mod`'s `tool` block pins), the GitHub Actions and the Python packages CI installs.
 

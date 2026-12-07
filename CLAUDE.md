@@ -58,7 +58,7 @@ Required tools:
 - [commitizen](https://commitizen-tools.github.io/commitizen/): `pip install -r .github/ci/requirements.txt`, the pinned version CI installs (build.yml, release.yml).
 - [go-winres](https://github.com/tc-hib/go-winres) (Windows builds only) and [govulncheck](https://go.dev/doc/security/vuln/): pinned by `go.mod`'s `tool` block and run with `go tool go-winres` / `go tool govulncheck`; nothing to install (sc-143990). `go tool` builds for `GOOS`, so to scan another platform build govulncheck first (`go build -o ./govulncheck golang.org/x/vuln/cmd/govulncheck`, then `GOOS=windows ./govulncheck ./...`), as `security.yml` does.
 
-Security gate (sc-143990): gosec runs inside golangci-lint on shipped code (tests and `test/` excluded in `.golangci.yml`). A by-design finding is suppressed at its line with `//nolint:gosec // <rule>: <why>`, never with a rule-wide exclusion; `security.yml` runs govulncheck per GOOS on every PR and weekly on `main` and fails only on a vulnerability the code calls. Dependabot (`.github/dependabot.yml`) bumps Go modules (tools included), Actions and `.github/ci/requirements.txt` weekly.
+Security gate (sc-143990): gosec runs inside golangci-lint on shipped code (tests and `test/` excluded in `.golangci.yml`). A by-design finding is suppressed at its line with `//nolint:gosec // <rule>: <why>`, never with a rule-wide exclusion; `security.yml` runs govulncheck per GOOS on every PR and weekly on `main` and fails only on a vulnerability the code calls; CodeQL runs beside them through GitHub's default setup (repository settings, nothing in `.github/`). Dependabot (`.github/dependabot.yml`) bumps Go modules (tools included), Actions and `.github/ci/requirements.txt` weekly.
 
 ## Architecture
 
