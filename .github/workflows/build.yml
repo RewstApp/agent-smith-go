@@ -78,7 +78,7 @@ jobs:
         run: ./scripts/build.ps1 | % { "binary_path=$_" } >> $env:GITHUB_OUTPUT
 
       - name: Upload binary
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.os }}
           path: ${{ steps.build.outputs.binary_path || './dist/*' }}
