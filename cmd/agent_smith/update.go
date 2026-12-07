@@ -221,6 +221,7 @@ func runUpdate(params *updateContext) {
 	}
 
 	if params.MqttQos != -1 {
+		//nolint:gosec // G115: newUpdateContext refuses any --mqtt-qos other than -1, 0 or 1
 		qos := byte(params.MqttQos)
 		device.MqttQos = &qos
 	} else {

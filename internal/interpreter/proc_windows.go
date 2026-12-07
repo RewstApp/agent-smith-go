@@ -43,6 +43,7 @@ func configureProcessGroup(cmd *exec.Cmd) processTree {
 			LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 		},
 	}
+	//nolint:gosec // G103: SetInformationJobObject takes a pointer to the limit structure and its size, the documented call pattern
 	if _, err := windows.SetInformationJobObject(
 		job,
 		windows.JobObjectExtendedLimitInformation,
@@ -88,6 +89,7 @@ func configureProcessGroup(cmd *exec.Cmd) processTree {
 			// standard fallback; the window in which that pid could have
 			// already exited and been reused by an unrelated process is
 			// negligible at this point in the call sequence.
+			//nolint:gosec // G115: a Windows process id is a DWORD, so it fits in uint32
 			handle, err := windows.OpenProcess(
 				windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE,
 				false,

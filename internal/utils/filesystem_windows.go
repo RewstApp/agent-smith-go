@@ -30,6 +30,7 @@ func syncPath(name string) error {
 	if info.IsDir() {
 		return nil
 	}
+	//nolint:gosec // G304: callers pass the agent's own files (WriteFileAtomic)
 	f, err := os.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -48,6 +49,7 @@ func syncPath(name string) error {
 // The file is opened without O_TRUNC and closed immediately, so a successful
 // probe leaves its contents untouched.
 func executableInUse(name string) (bool, error) {
+	//nolint:gosec // G304: probes the agent's own installed executable
 	file, err := os.OpenFile(name, os.O_WRONLY, 0)
 	if err == nil {
 		return false, file.Close()
@@ -177,6 +179,7 @@ func applyOwnerOnlyACL(path string, extraAccount string, recursive bool) error {
 	}
 
 	run := func(args ...string) error {
+		//nolint:gosec // G204: icacls with the agent's own path and fixed grant arguments, each its own argument
 		cmd := exec.Command("icacls", args...)
 		output, err := cmd.CombinedOutput()
 		if err != nil {
@@ -229,6 +232,7 @@ func GrantReadAccess(path string, account string) error {
 	if fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() {
 		return fmt.Errorf("refusing to use %s: exists and is not a plain file", path)
 	}
+	//nolint:gosec // G204: icacls with the bundle's path and an account name, each its own argument
 	cmd := exec.Command("icacls", path, "/grant", account+":R")
 	output, err := cmd.CombinedOutput()
 	if err != nil {

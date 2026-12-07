@@ -36,6 +36,7 @@ func resolveClockOffset(dataDir string) time.Duration {
 	if clockOffsetOverrideFileStr == "" {
 		return 0
 	}
+	//nolint:gosec // G304: an integration-build knob (empty in release builds) naming a file in the agent's data directory
 	data, err := os.ReadFile(filepath.Join(dataDir, clockOffsetOverrideFileStr))
 	if err != nil {
 		return 0

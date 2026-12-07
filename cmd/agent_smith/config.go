@@ -102,6 +102,7 @@ func runConfig(params *configContext) error {
 	response.Configuration.LogCompress = params.LogCompress
 
 	if params.MqttQos != -1 {
+		//nolint:gosec // G115: newConfigContext refuses any --mqtt-qos other than -1, 0 or 1
 		qos := byte(params.MqttQos)
 		response.Configuration.MqttQos = &qos
 	}
@@ -469,6 +470,7 @@ func readConfigJSON(params *configContext, logger hclog.Logger) ([]byte, error) 
 			r = os.Stdin
 		}
 	} else {
+		//nolint:gosec // G703: --config-json names a file the operator running the install chose
 		f, err := os.Open(params.ConfigJSON)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read configuration from %s: %w", source, err)
@@ -563,6 +565,7 @@ func fetchConfigurationOnce(
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: configHTTPTimeout}
 	}
+	//nolint:gosec // G704: the request goes to --config-url, the endpoint the operator running the install named
 	res, err := httpClient.Do(req)
 	if err != nil {
 		// Connection refused, DNS, or the configHTTPTimeout ceiling: nothing was

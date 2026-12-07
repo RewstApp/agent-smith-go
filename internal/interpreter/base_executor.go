@@ -31,6 +31,7 @@ var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 // of relying solely on directory permissions never having been momentarily
 // wrong.
 func verifyScriptUnchanged(path string, expected []byte) error {
+	//nolint:gosec // G304: path is the script this executor just wrote in its own scripts directory
 	onDisk, err := os.ReadFile(path)
 	if err != nil {
 		return err

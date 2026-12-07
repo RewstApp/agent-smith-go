@@ -169,6 +169,7 @@ func resolveLatestReleaseUrl(logger hclog.Logger, dataDir string, defaultUrl str
 	}
 
 	path := filepath.Join(dataDir, releaseUrlOverrideFileStr)
+	//nolint:gosec // G304: an integration-build knob (empty in release builds) naming a file in the agent's data directory
 	contents, err := os.ReadFile(path)
 	if err != nil {
 		if !os.IsNotExist(err) {

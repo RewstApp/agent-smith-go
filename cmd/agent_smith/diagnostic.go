@@ -920,6 +920,7 @@ func readSpoolState(dir string) spoolState {
 		if entry.IsDir() {
 			continue
 		}
+		//nolint:gosec // G304: an entry of the agent's own owner-only spool directory
 		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			continue
@@ -1135,7 +1136,7 @@ func runTempDirTest(target agentInfo) {
 	// Test writing a temp file
 	testFile := filepath.Join(scriptsDir, "diagnostic-test.tmp")
 	testContent := []byte("agent_smith diagnostic test")
-	err = os.WriteFile(testFile, testContent, 0o644)
+	err = os.WriteFile(testFile, testContent, 0o600)
 	if err != nil {
 		printResult(
 			checkScriptsDirWrite,
@@ -1147,6 +1148,7 @@ func runTempDirTest(target agentInfo) {
 	printResult(checkScriptsDirWrite, true, "File write successful")
 
 	// Test reading it back
+	//nolint:gosec // G304: reads back the test file this check just wrote in the scripts directory
 	readBack, err := os.ReadFile(testFile)
 	if err != nil {
 		printResult(

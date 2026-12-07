@@ -93,6 +93,7 @@ func (r *loggerCommandRunner) Run(priority, source, message string) error {
 // tears down command trees for the same reason. WaitDelay then covers what the
 // group kill cannot: a descendant that left the group still holding the pipe.
 func newLoggerCommand(ctx context.Context, binary, priority, source, message string) *exec.Cmd {
+	//nolint:gosec // G204: binary is the resolved logger path and every value is its own argument; no shell is involved
 	cmd := exec.CommandContext(ctx, binary, "-p", priority, "-t", source, message)
 
 	if cmd.SysProcAttr == nil {

@@ -69,6 +69,7 @@ func defaultPSRunner(ctx context.Context, script string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	//nolint:gosec // G204: script is one of this file's fixed WMI queries, passed as one argument
 	cmd := exec.CommandContext(
 		ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script,
 	)
@@ -91,6 +92,7 @@ func defaultPSRunner(ctx context.Context, script string) (string, error) {
 type scQueryFunc func(ctx context.Context, name string) error
 
 func defaultSCQuery(ctx context.Context, name string) error {
+	//nolint:gosec // G204: name is one of IsEntraConnectServer's fixed service names, passed as one argument
 	return exec.CommandContext(ctx, "sc", "query", name).Run()
 }
 

@@ -184,6 +184,7 @@ func gzipFile(src, dst string) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	//nolint:gosec // G304: dst is the rotated copy's .gz.tmp beside the agent's own log file
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err

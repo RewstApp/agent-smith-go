@@ -6,9 +6,6 @@ $env:GOARCH = "amd64" # Use 64-bit as default architecture
 $versionFlag = "-X github.com/RewstApp/agent-smith-go/internal/version.Version=v$(cz version -p)"
 
 if ($IsWindows) {
-    # Install go package 
-    go install github.com/tc-hib/go-winres@latest
-
     # Set build output 
     $buildOutput = "./dist/rewst_agent_config.win.exe"
 
@@ -30,8 +27,9 @@ if ($IsWindows) {
     # Copy the icon
     Copy-Item "./winres/logo-rewsty.ico" "./dist/logo-rewsty.ico"
 
-    # Use the go-winres to patch the executables
-    go-winres patch --no-backup --in "./dist/winres.json" $buildOutput
+    # Patch the executable with go-winres, the version go.mod's tool block
+    # pins (sc-143990; it was `go install ...@latest` before)
+    go tool go-winres patch --no-backup --in "./dist/winres.json" $buildOutput
 
     Write-Output $buildOutput
 }
