@@ -66,6 +66,8 @@ Agent Smith deploys differently based on the operating system, with organization
 
 ### macOS Deployment
 
+macOS 13 Ventura or later: the release binaries are built with Go 1.27, which requires it (sc-143989).
+
 **Installation Paths** (`internal/agent/installation_darwin.go:11-57`):
 - **Program Directory**: `/usr/local/bin/rewst_remote_agent/{ORG_ID}/`
 - **Data Directory**: `/Library/Application Support/rewst_remote_agent/{ORG_ID}/`

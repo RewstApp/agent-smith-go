@@ -44,13 +44,15 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ./dist
-          key: build-${{ matrix.os }}-go1.25.0-${{ hashFiles('**/*.go', 'go.sum', 'go.mod') }}
+          # go.mod, hashed into the key, carries the Go version setup-go installs
+          # (go-version-file), so a Go upgrade misses the cache (sc-143989).
+          key: build-${{ matrix.os }}-${{ hashFiles('**/*.go', 'go.sum', 'go.mod') }}
 
       - name: Setup go
         if: ${{ !inputs.cache || steps.cache-build.outputs.cache-hit != 'true' }}
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.0"
+          go-version-file: go.mod
           cache: true
 
       - name: Setup python

@@ -24,7 +24,7 @@ jobs:
       - name: Setup go
         uses: actions/setup-go@v6
         with:
-          go-version: "1.25.0"
+          go-version-file: go.mod
           cache: true
 
       - name: Run all tests
