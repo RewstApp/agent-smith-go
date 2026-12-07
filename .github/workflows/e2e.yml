@@ -2043,8 +2043,9 @@ jobs:
   # The stub broker plays a generic MQTT 3.1.1 broker: a username and password
   # it checks, commands on hermetic/{device_id}/commands, and no device twin.
   # The agent is installed with broker "mqtt" from a configuration that has no
-  # IoT Hub fields at all, runs a command over the broker with its postback
-  # asserted, is refused (and says so) when the broker's password changes
+  # IoT Hub fields at all - read from a local file with --config-json, so no
+  # config endpoint is involved (sc-139473) - runs a command over the broker
+  # with its postback asserted, is refused (and says so) when the broker's password changes
   # under it, and logs in again once it is restored - without the password
   # ever reaching its log.
   hermetic-generic-broker:
@@ -2072,6 +2073,7 @@ jobs:
           service: ${{ matrix.service }}
           log_file: ${{ matrix.log_file }}
           generic: "true"
+          config_json: "true"
 
       - name: Assert the agent subscribed to the configured topic and named what it skips
         timeout-minutes: 5

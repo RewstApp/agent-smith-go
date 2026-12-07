@@ -14,7 +14,7 @@ Agent Smith runs as a system service on Windows, Linux, and macOS. Installation 
 ### Prerequisites
 
 - A Rewst organization ID
-- Configuration URL and secret from your Rewst platform (or your own endpoint, with your own Azure IoT Hub or MQTT broker: see "Connecting Agent Smith to your workflow or server")
+- Configuration URL and secret from your Rewst platform (or your own endpoint, with your own Azure IoT Hub or MQTT broker: see "Connecting Agent Smith to your workflow or server"), or the configuration itself in a file (`--config-json`)
 - Administrative/root privileges for service installation
 
 ### Basic Installation
@@ -36,6 +36,7 @@ rewst_agent_config.win.exe --org-id YOUR_ORG_ID --config-url CONFIG_URL --config
 
 ### Configuration Options
 
+- `--config-json`: install from a configuration document in a file - the `{"configuration": {...}}` a config endpoint answers - instead of `--config-url` and `--config-secret`, which it cannot be combined with; `-` reads it from stdin. See step 1 of "Connecting Agent Smith to your workflow or server".
 - `--logging-level`: Set logging verbosity (`info`, `warn`, `error`, `debug`)  
 - `--syslog`: Also forward every log line to the system log (syslog on Linux/macOS, the Application event log on Windows). The log file is always written; see "Bounded, Non-Fatal Syslog Forwarding".
 - `--disable-agent-postback`: Disable agent postback
@@ -223,6 +224,26 @@ Fetch"). On a host that already has the agent, the new configuration is
 written before the old service is stopped, so get the endpoint right
 before reinstalling over a working agent: an install that aborts after
 that point restarts the old binary on the new configuration.
+
+**Or without an endpoint (sc-139473).** If you already hold the values - an
+RMM script that has the device's id and key, say - skip the endpoint and
+hand the agent the document it would have answered with:
+
+```bash
+sudo ./rewst_agent_config.linux.bin --org-id YOUR_ORG_ID --config-json agent-config.json
+# or from stdin, so the key never touches the disk before the agent's own owner-only config.json:
+produce-config | sudo ./rewst_agent_config.linux.bin --org-id YOUR_ORG_ID --config-json -
+```
+
+The file is step 3's response document, `{"configuration": {...}}`, and it
+goes through the same code as a fetched one: the same required fields and
+error messages, unknown keys dropped, the install flags applied over it with
+the same precedence, and the same 10 MiB bound. The install log names the
+source (`Read configuration: source="file agent-config.json"`, or
+`source=stdin`) and logs the configuration only with its secrets masked.
+`--config-json` cannot be combined with `--config-url` or `--config-secret`,
+and nothing is retried: a missing, unreadable or oversized file fails the
+install at once. `--update` is unchanged; it never fetches.
 
 The installed agent updates itself from this repository's GitHub releases
 (`release_channel` picks stable or beta). If you run a build of your own,
@@ -472,7 +493,10 @@ only; on Linux and macOS the executor always posts back.
 
 ### 7. A minimal config endpoint
 
-Twenty-odd lines of standard-library Python answer step 2 with step 3.
+The endpoint is optional: with `--config-json` (step 1) the install reads
+step 3's document from a file or stdin instead. When you do want one -
+say, to hand every new host its own device - twenty-odd lines of
+standard-library Python answer step 2 with step 3.
 It checks the secret before reading anything and answers a bad request
 without crashing:
 
