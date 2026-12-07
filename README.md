@@ -2853,17 +2853,12 @@ Required tools and packages:
 
 - [Go](https://go.dev/dl/) 1.27.4, the version `go.mod`'s `go` line names. CI installs that version from `go.mod` (`actions/setup-go`'s `go-version-file`), so `go.mod` is the one place to change it.
 
-- [commitizen](https://commitizen-tools.github.io/commitizen/): To use a standardized description of commits.
+- [commitizen](https://commitizen-tools.github.io/commitizen/): To use a standardized description of commits. CI installs the version `.github/ci/requirements.txt` pins; install the same one:
   ```
-  pipx ensurepath
-  pipx install commitizen
-  pipx upgrade commitizen
+  pip install -r .github/ci/requirements.txt
   ```
 
-- [go-winres](https://github.com/tc-hib/go-winres): To embed icons and file versions to windows executables.
-  ```
-  go install github.com/tc-hib/go-winres@latest
-  ```
+- [go-winres](https://github.com/tc-hib/go-winres): To embed icons and file versions to windows executables. Nothing to install: `go.mod`'s `tool` block pins it, and `scripts/build.ps1` runs it as `go tool go-winres`.
 
 Run the following command using `powershell` or `pwsh` to build the binary:
 ```
@@ -3017,7 +3012,10 @@ Tests run automatically on:
 
 ## Code Quality and Linting
 
-Agent Smith uses [golangci-lint](https://golangci-lint.run/) for strict security and code formatting enforcement.
+Agent Smith uses [golangci-lint](https://golangci-lint.run/) for strict security and code formatting enforcement, and [govulncheck](https://go.dev/doc/security/vuln/) for known vulnerabilities in the code it ships (sc-143990).
+
+- **gosec** runs with golangci-lint on the shipped code; tests and the fixtures under `test/` are excluded (`.golangci.yml`). A finding that is by design - the agent runs the scripts it is sent and reads files it owns - is suppressed at its line with `//nolint:gosec // <rule>: <why it is safe>`, never by turning the rule off.
+- **govulncheck** fails on a vulnerability the code calls. One in a package that is imported but not reached, or in a module that is required but not imported, is printed but doesn't fail.
 
 ### Running Locally
 
@@ -3035,11 +3033,27 @@ golangci-lint run
 golangci-lint run --fix
 ```
 
+#### **Check for known vulnerabilities:**
+
+govulncheck is pinned by `go.mod`'s `tool` block. Scan each platform, since build tags pick its files:
+```bash
+GOOS=linux go tool govulncheck ./...
+```
+`go tool` builds for `GOOS`, so to scan another platform, build govulncheck for your machine first:
+```bash
+go build -o ./govulncheck golang.org/x/vuln/cmd/govulncheck
+GOOS=windows ./govulncheck ./...
+```
+
 ### CI/CD
 
-Linting runs automatically on:
-- Every pull request
-- Every push to main branch
+Every pull request to `main` runs:
+- **Lint** (`lint.yml`): golangci-lint, gosec included, on Windows, Linux and macOS.
+- **Security** (`security.yml`): govulncheck for `GOOS=linux`, `windows` and `darwin`. It also runs every Monday on `main`, so an advisory against code already shipped turns up without a pull request.
+- **Test** (`test.yml`) and **Coverage** (`coverage.yml`).
+- **CodeQL** (`Analyze (go)`, `Analyze (actions)`): GitHub's default code-scanning setup, configured in the repository settings rather than in `.github/`.
+
+Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for the Go modules (including the tools `go.mod`'s `tool` block pins), the GitHub Actions and the Python packages CI installs.
 
 ## Contributing
 Contributions are always welcome. Please submit a PR!

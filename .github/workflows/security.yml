@@ -1,0 +1,51 @@
+name: Security
+
+# govulncheck on every pull request, and weekly on main so an advisory
+# published against code already shipped surfaces without waiting for a PR
+# (sc-143990). It fails only on a vulnerability the agent's code calls: one in a
+# package that is imported but not reached, or in a module that is required but
+# not imported, is printed and passes. gosec runs with golangci-lint in
+# lint.yml.
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    # Mondays 06:17 UTC.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  govulncheck:
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # Build tags pick each platform's files, so each is scanned on its
+        # own; the scan reads source, so one Linux runner covers all three.
+        goos:
+          - linux
+          - windows
+          - darwin
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # govulncheck is pinned by go.mod's tool block. It is built for the
+      # runner first: `go tool` with GOOS=windows would build a Windows binary
+      # it cannot exec here.
+      - name: Build govulncheck
+        run: go build -o "$RUNNER_TEMP/govulncheck" golang.org/x/vuln/cmd/govulncheck
+
+      - name: govulncheck (GOOS=${{ matrix.goos }})
+        env:
+          GOOS: ${{ matrix.goos }}
+        run: '"$RUNNER_TEMP/govulncheck" ./...'

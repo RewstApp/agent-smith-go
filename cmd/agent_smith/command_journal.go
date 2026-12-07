@@ -394,6 +394,7 @@ func (j *commandJournal) pruneLocked() {
 	}
 	for _, name := range names {
 		path := filepath.Join(j.dir, name)
+		//nolint:gosec // G304: an entry of the agent's own owner-only journal directory
 		data, readErr := os.ReadFile(path)
 		if readErr != nil {
 			continue
@@ -424,6 +425,7 @@ func (j *commandJournal) listLocked(suffix string) ([]string, error) {
 
 func (j *commandJournal) readLocked(path string) (journalEntry, error) {
 	var entry journalEntry
+	//nolint:gosec // G304: path is a journal entry: the journal directory and a SHA-256 of the key
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return entry, fmt.Errorf("read journal entry: %w", err)
@@ -451,6 +453,7 @@ func (j *commandJournal) writeLocked(path string, v any) error {
 }
 
 func fileExists(path string) bool {
+	//nolint:gosec // G703: callers pass journal entry paths, named by a SHA-256 of the key, never the raw post id
 	_, err := os.Lstat(path)
 	return err == nil
 }

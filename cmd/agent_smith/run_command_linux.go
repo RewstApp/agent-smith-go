@@ -21,6 +21,7 @@ import (
 // scopes don't accumulate one per update.
 func detachedCommand(path string, args []string, stdout, stderr *os.File) *exec.Cmd {
 	scopeArgs := append([]string{"--scope", "--collect", "--quiet", "--", path}, args...)
+	//nolint:gosec // G204: path is the auto-update helper, the downloaded installer verified against the release's SHA-256 digest; no shell is involved
 	cmd := exec.Command("systemd-run", scopeArgs...)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr

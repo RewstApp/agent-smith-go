@@ -147,6 +147,7 @@ func runDiagnosticBundle(
 		"journal.txt": journalListing(filepath.Join(dataDir, "command_journal")),
 		"spool.txt":   spoolListing(filepath.Join(dataDir, "postback_spool"), now),
 	}
+	//nolint:gosec // G304: health.json in the agent's own owner-only data directory
 	if health, err := os.ReadFile(filepath.Join(dataDir, healthFileName)); err == nil {
 		fixed[healthFileName] = healthEntry(health)
 	}
@@ -740,6 +741,7 @@ func listing(dir, detailHeader string, detail func(name string, raw []byte) stri
 		}
 		extra := ""
 		if !entry.IsDir() && info.Size() < 1<<20 {
+			//nolint:gosec // G304: a file listed from the agent's own owner-only data directory
 			if raw, err := os.ReadFile(filepath.Join(dir, entry.Name())); err == nil {
 				extra = detail(entry.Name(), raw)
 			}

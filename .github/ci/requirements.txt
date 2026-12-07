@@ -1,0 +1,3 @@
+# Python packages CI installs (build.yml, release.yml), pinned so a new release
+# cannot change a build overnight (sc-143990); Dependabot proposes updates.
+commitizen==4.20.1

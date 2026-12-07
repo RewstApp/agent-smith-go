@@ -1,0 +1,34 @@
+version: 2
+
+# Weekly update PRs (sc-143990): Go modules, including the tools go.mod's tool
+# block pins (govulncheck, go-winres); the GitHub Actions used by the workflows
+# and the composite actions; and the Python packages CI installs (commitizen).
+# Minor and patch updates of each ecosystem arrive as one grouped PR; a major
+# update gets its own.
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+    groups:
+      actions-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: pip
+    directory: /.github/ci
+    schedule:
+      interval: weekly

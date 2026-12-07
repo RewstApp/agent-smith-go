@@ -11,10 +11,21 @@ run:
 linters:
   enable:
     - errcheck
+    - gosec
     - govet
     - ineffassign
     - staticcheck
     - unused
+  exclusions:
+    rules:
+      # gosec reviews the code the agent ships (sc-143990). Tests and the
+      # fixtures under test/ write temporary files, run the binary they built
+      # and hold made-up credentials by design. In shipped code, a finding that
+      # is by design is suppressed at its line with //nolint:gosec and the
+      # reason, never by turning a rule off here.
+      - path: (_test\.go$|^test/)
+        linters:
+          - gosec
 formatters:
   enable:
     - gci

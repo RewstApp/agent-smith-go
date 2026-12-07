@@ -231,6 +231,7 @@ func JitteredBackoff(base, maxBackoff time.Duration, step int) time.Duration {
 		backoff = maxBackoff
 	}
 
+	//nolint:gosec // G404: the jitter only spreads retries apart; nothing depends on it being unpredictable
 	jitter := time.Duration(float64(backoff) * 0.25 * (2*rand.Float64() - 1))
 	backoff += jitter
 	if backoff > maxBackoff {
@@ -265,6 +266,7 @@ func (g *ReconnectTimeoutGenerator) Next() {
 		g.base = maxTimeout
 	}
 
+	//nolint:gosec // G404: the jitter only spreads retries apart; nothing depends on it being unpredictable
 	jitter := time.Duration(float64(g.base) * 0.25 * (2*rand.Float64() - 1))
 	g.timeout = g.base + jitter
 	if g.timeout > maxTimeout {

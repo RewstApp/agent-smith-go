@@ -82,6 +82,7 @@ func (*defaultFileSystem) Executable() (string, error) {
 }
 
 func (*defaultFileSystem) ReadFile(name string) ([]byte, error) {
+	//nolint:gosec // G304: the FileSystem seam over os.ReadFile; the agent reads only paths inside its own directories through it
 	return os.ReadFile(name)
 }
 

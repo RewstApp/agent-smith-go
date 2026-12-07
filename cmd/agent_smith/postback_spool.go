@@ -485,6 +485,7 @@ func (s *postbackSpool) flush(
 		}
 
 		path := filepath.Join(s.dir, name)
+		//nolint:gosec // G304: an entry of the agent's own owner-only spool directory
 		data, err := os.ReadFile(path)
 		if err != nil {
 			if !os.IsNotExist(err) {

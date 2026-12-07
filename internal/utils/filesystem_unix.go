@@ -14,6 +14,7 @@ import (
 // the new directory entry is forced to the device along with the data the
 // preceding file sync already wrote.
 func syncPath(name string) error {
+	//nolint:gosec // G304: callers pass the agent's own files and directories (WriteFileAtomic)
 	f, err := os.Open(name)
 	if err != nil {
 		return err
@@ -33,6 +34,7 @@ func syncPath(name string) error {
 // The file is opened without O_TRUNC and closed immediately, so a successful
 // probe leaves its contents untouched.
 func executableInUse(name string) (bool, error) {
+	//nolint:gosec // G304: probes the agent's own installed executable
 	file, err := os.OpenFile(name, os.O_WRONLY, 0)
 	if err == nil {
 		return false, file.Close()
@@ -87,6 +89,7 @@ func EnsureSecureDir(path string) error {
 		return fmt.Errorf("failed to read ownership of %s", path)
 	}
 
+	//nolint:gosec // G115: the effective uid is a uid_t, an unsigned 32-bit value on Linux and macOS
 	euid := uint32(os.Geteuid())
 	if stat.Uid != euid {
 		if err := os.Chown(path, int(euid), os.Getegid()); err != nil {
@@ -138,6 +141,7 @@ func EnsureSecureFile(path string) error {
 		return fmt.Errorf("failed to read ownership of %s", path)
 	}
 
+	//nolint:gosec // G115: the effective uid is a uid_t, an unsigned 32-bit value on Linux and macOS
 	euid := uint32(os.Geteuid())
 	if stat.Uid != euid {
 		if err := os.Chown(path, int(euid), os.Getegid()); err != nil {

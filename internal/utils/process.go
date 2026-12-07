@@ -29,6 +29,7 @@ func ProcessRunningFromExecutable(path string) (bool, error) {
 		return false, err
 	}
 
+	//nolint:gosec // G115: gopsutil takes int32 process ids, and this process's id fits
 	self := int32(os.Getpid())
 	targets := executablePathAliases(path)
 

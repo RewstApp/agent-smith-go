@@ -78,6 +78,7 @@ func querySession(session, class uint32) (string, error) {
 		buf  *uint16
 		size uint32
 	)
+	//nolint:gosec // G103: WTSQuerySessionInformationW fills a buffer pointer and a size through out-pointers, the documented call pattern
 	r1, _, e1 := procWTSQuerySessionInformationW.Call(
 		wtsCurrentServerHandle,
 		uintptr(session),
@@ -88,6 +89,7 @@ func querySession(session, class uint32) (string, error) {
 	if r1 == 0 {
 		return "", fmt.Errorf("WTSQuerySessionInformation(class %d) failed: %w", class, e1)
 	}
+	//nolint:gosec // G103: frees the buffer WTSQuerySessionInformationW allocated, as the API requires
 	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(buf)))
 	return windows.UTF16PtrToString(buf), nil
 }

@@ -43,8 +43,9 @@ jobs:
         # directory is on PATH, so cz is found the same way. pipx 1.19.3 broke
         # this step on Ubuntu ("Cannot write the shared pip path") and macOS
         # ("cannot trust the Python interpreter"), sc-143606, and pipx adds
-        # nothing on a throwaway runner.
-        run: pip install commitizen
+        # nothing on a throwaway runner. The version is pinned in
+        # .github/ci/requirements.txt (sc-143990).
+        run: pip install -r .github/ci/requirements.txt
 
       - name: Bump version and tag
         id: bump
@@ -113,8 +114,9 @@ jobs:
         # directory is on PATH, so cz is found the same way. pipx 1.19.3 broke
         # this step on Ubuntu ("Cannot write the shared pip path") and macOS
         # ("cannot trust the Python interpreter"), sc-143606, and pipx adds
-        # nothing on a throwaway runner.
-        run: pip install commitizen
+        # nothing on a throwaway runner. The version is pinned in
+        # .github/ci/requirements.txt (sc-143990).
+        run: pip install -r .github/ci/requirements.txt
 
       - name: Extract version
         id: extract_version
