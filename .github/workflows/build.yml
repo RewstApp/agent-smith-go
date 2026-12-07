@@ -57,7 +57,7 @@ jobs:
 
       - name: Setup python
         if: ${{ !inputs.cache || steps.cache-build.outputs.cache-hit != 'true' }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
