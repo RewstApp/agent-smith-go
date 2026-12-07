@@ -16,6 +16,7 @@ Agent Smith runs as a system service on Windows, Linux, and macOS. Installation 
 - A Rewst organization ID
 - Configuration URL and secret from your Rewst platform (or your own endpoint, with your own Azure IoT Hub or MQTT broker: see "Connecting Agent Smith to your workflow or server"), or the configuration itself in a file (`--config-json`)
 - Administrative/root privileges for service installation
+- On macOS, macOS 13 Ventura or later. The release binaries are built with Go 1.27, which requires it, so a release built with it does not start on macOS 12; there, the `--update` helper the auto-updater launches is that release and exits before it stops anything, leaving the installed agent running the release it has. On Windows and Linux, the versions Go 1.27 supports: see Go's [minimum requirements](https://go.dev/wiki/MinimumRequirements)
 
 ### Basic Installation
 
@@ -2850,6 +2851,8 @@ same machine, not a network endpoint an operator might need to tune.
 ## Build
 Required tools and packages:
 
+- [Go](https://go.dev/dl/) 1.27.4, the version `go.mod`'s `go` line names. CI installs that version from `go.mod` (`actions/setup-go`'s `go-version-file`), so `go.mod` is the one place to change it.
+
 - [commitizen](https://commitizen-tools.github.io/commitizen/): To use a standardized description of commits.
   ```
   pipx ensurepath
@@ -3020,7 +3023,7 @@ Agent Smith uses [golangci-lint](https://golangci-lint.run/) for strict security
 
 #### **Install golangci-lint:**
 
-See this [guide](https://golangci-lint.run/docs/welcome/install/local/) to learn how to install golangci-lint on your local machine.
+See this [guide](https://golangci-lint.run/docs/welcome/install/local/) to learn how to install golangci-lint on your local machine. CI runs v2.15.0 (`.github/workflows/lint.yml`). A golangci-lint built with an older Go than the one `go.mod` names cannot load this module, so use v2.15.0 or later, or build it with Go 1.27.
 
 #### **Run linter:**
 ```bash

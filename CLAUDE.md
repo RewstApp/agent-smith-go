@@ -53,6 +53,8 @@ A feature section that says how something is configured links to where the reade
 ## Development Dependencies
 
 Required tools:
+- Go 1.27.4: `go.mod`'s `go` line is the one pin, and every `actions/setup-go` step reads it through `go-version-file` (sc-143989). Go 1.27 requires macOS 13 or later, so release binaries do not start on macOS 12.
+- [golangci-lint](https://golangci-lint.run/) v2.15.0, as `lint.yml` pins it: a build made with a Go older than `go.mod`'s cannot lint this module.
 - [commitizen](https://commitizen-tools.github.io/commitizen/): `pipx install commitizen`
 - [go-winres](https://github.com/tc-hib/go-winres): `go install github.com/tc-hib/go-winres@latest` (Windows builds only)
 
