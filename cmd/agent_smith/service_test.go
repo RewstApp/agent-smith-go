@@ -652,6 +652,10 @@ func (m *mockMQTTClient) SubscribeMultiple(
 }
 func (m *mockMQTTClient) Unsubscribe(_ ...string) pahomqtt.Token       { return &mockMQTTToken{} }
 func (m *mockMQTTClient) AddRoute(_ string, _ pahomqtt.MessageHandler) {}
+
+// DeleteRoute joined paho's Client interface in v1.5.2; the agent never calls it.
+func (m *mockMQTTClient) DeleteRoute(_ string) {}
+
 func (m *mockMQTTClient) OptionsReader() pahomqtt.ClientOptionsReader {
 	return pahomqtt.NewOptionsReader(pahomqtt.NewClientOptions())
 }
