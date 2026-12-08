@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario
         timeout-minutes: 20
@@ -425,7 +425,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario
         timeout-minutes: 20
@@ -727,7 +727,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario
         timeout-minutes: 20
@@ -950,7 +950,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario
         timeout-minutes: 20
@@ -1368,7 +1368,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario
         timeout-minutes: 20
@@ -1764,7 +1764,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario with only the proxy as egress
         timeout-minutes: 20
@@ -1957,7 +1957,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario with a small, compressed log
         timeout-minutes: 20
@@ -2059,7 +2059,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Set up the hermetic scenario against a generic MQTT broker
         timeout-minutes: 20
@@ -2194,7 +2194,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Download compiled binary
         uses: ./.github/actions/download-binary
@@ -2259,14 +2259,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.ref }}
           fetch-depth: 0
 
       - name: Cache integration test build output
         id: cache-build
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ./dist
           # go.mod, hashed into the key, carries the Go version setup-go installs
@@ -2275,7 +2275,7 @@ jobs:
 
       - name: Setup go
         if: steps.cache-build.outputs.cache-hit != 'true'
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -2287,7 +2287,7 @@ jobs:
         run: ./scripts/build_integration_test.ps1 | % { "binary_path=$_" } >> $env:GITHUB_OUTPUT
 
       - name: Upload integration test binary
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: it-${{ matrix.os }}
           path: ${{ steps.build.outputs.binary_path || './dist/*' }}
@@ -2410,7 +2410,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Fresh install from the live config endpoint; every scenario job starts here.
       # Bounded below the job so a hung install is attributed to this step.
@@ -2629,7 +2629,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Fresh install from the live config endpoint; every scenario job starts here.
       # Bounded below the job so a hung install is attributed to this step.
@@ -2792,7 +2792,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Fresh install from the live config endpoint; every scenario job starts here.
       # Bounded below the job so a hung install is attributed to this step.
@@ -3068,7 +3068,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Fresh install from the live config endpoint; every scenario job starts here.
       # Bounded below the job so a hung install is attributed to this step.
@@ -3192,7 +3192,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Stub broker, stand-in engine and stub config endpoint on the runner, then
       # an install from them under this job's own device id (sc-126319).
@@ -3380,7 +3380,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Stub broker, stand-in engine and stub config endpoint on the runner, then
       # an install from them under this job's own device id (sc-126319).
@@ -3664,7 +3664,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Stub broker, stand-in engine and stub config endpoint on the runner, then
       # an install from them under this job's own device id (sc-126319).
@@ -3869,7 +3869,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Stub broker, stand-in engine and stub config endpoint on the runner, then
       # an install from them under this job's own device id (sc-126319).
@@ -4091,7 +4091,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Stub broker, stand-in engine and stub config endpoint on the runner, then
       # an install from them under this job's own device id (sc-126319).
@@ -4284,7 +4284,7 @@ jobs:
       STUB_CONFIG_SECRET: hermetic-secret
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Download compiled binary
         uses: ./.github/actions/download-binary
@@ -4488,7 +4488,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Provision service account
         timeout-minutes: 5
@@ -4612,7 +4612,7 @@ jobs:
       STUB_CONFIG_SECRET: "stub-config-secret"
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       # Downloaded here rather than through the install-agent action, which
       # would fetch the same artifacts a second time: this job drives config
