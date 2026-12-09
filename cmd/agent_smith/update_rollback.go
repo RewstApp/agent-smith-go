@@ -21,7 +21,9 @@ import (
 // agent worked: a release that crashed on its first connect or never
 // subscribed left the endpoint offline until a fix shipped and was pulled.
 // The helper now keeps the binary it replaces, waits for the new agent to
-// subscribe, and reinstalls the previous one when it does not.
+// subscribe, and reinstalls the previous one when it does not. Since
+// sc-141247 a manual --update does the same when given --verify-update, and
+// the rollback puts config.json back too.
 
 const (
 	// updateVerifyPollInterval is how often the helper re-reads the update
@@ -40,10 +42,17 @@ const (
 	updateVerifyStatusTimeout = 10 * time.Second
 	// unknownVersion names a previous binary that carries no version stamp.
 	unknownVersion = "unknown"
+	// updateVerifyRunMargin is what a --verify-update run may take beyond
+	// its window: up to agentProcessExitTimeout for the old agent to exit
+	// before the swap, as long again for the updated one in a rollback, and
+	// a minute for the rest. The opening line adds it to the window as the
+	// timeout to allow the command.
+	updateVerifyRunMargin = 2*agentProcessExitTimeout + time.Minute
 )
 
-// updateGuard is one auto-update's rollback: the executable it replaced, the
-// versions on both sides, and the wait for the new one to subscribe.
+// updateGuard is one verified update's rollback: the executable and
+// config.json it replaced, the versions on both sides, what started it, and
+// the wait for the new one to subscribe.
 type updateGuard struct {
 	logger     hclog.Logger
 	fs         utils.FileSystem
@@ -51,9 +60,15 @@ type updateGuard struct {
 	exePath    string
 	from       string
 	to         string
+	trigger    agent.UpdateTrigger
 	previous   []byte
 	window     time.Duration
 	exitWait   exitWaitOptions
+
+	// configPath and previousConfig are config.json as the run found it,
+	// before it saved its flags into it (sc-141247); nil until it is read.
+	configPath     string
+	previousConfig []byte
 
 	// The wait's cadence, limits and clock; zero values select the defaults.
 	// Tests only.
@@ -73,6 +88,7 @@ func keepPreviousExecutable(
 	fsys utils.FileSystem,
 	updatesDir string,
 	exePath string,
+	trigger agent.UpdateTrigger,
 ) (*updateGuard, error) {
 	from, err := version.OfExecutable(exePath)
 	if err != nil {
@@ -105,6 +121,7 @@ func keepPreviousExecutable(
 		exePath:    exePath,
 		from:       from,
 		to:         version.Version,
+		trigger:    trigger,
 		previous:   data,
 		window:     agent.DefaultUpdateVerifyTimeout,
 	}, nil
@@ -169,7 +186,25 @@ func (g *updateGuard) record(outcome agent.UpdateOutcome, reason string) error {
 		At:      g.clock().UTC(),
 		Outcome: outcome,
 		Reason:  reason,
+		Trigger: g.trigger,
 	})
+}
+
+// keepConfig holds config.json as the run read it, before the run rewrites
+// it, for restoreConfig.
+func (g *updateGuard) keepConfig(path string, data []byte) {
+	g.configPath = path
+	g.previousConfig = data
+}
+
+// restoreConfig writes config.json back as the run found it, with the same
+// atomic write and owner-only mode the update used. A guard that never read
+// it has nothing to put back.
+func (g *updateGuard) restoreConfig() error {
+	if g.previousConfig == nil {
+		return nil
+	}
+	return utils.WriteFileAtomic(g.fs, g.configPath, g.previousConfig, utils.SecureFileMode)
 }
 
 // markPending records the update as waiting for the new release to
@@ -255,11 +290,13 @@ func (g *updateGuard) verify(svc service.Service) (bool, string) {
 }
 
 // rollback reinstalls the previous executable after the new release failed
-// verification: stop the service, wait for the process to exit, write the
-// kept binary back with the same atomic write the update used, record the
-// outcome and start the service. The record is written before the start, so
-// the agent it starts reports the rollback, not the pending update.
-func (g *updateGuard) rollback(svc service.Service, reason string) {
+// verification: stop the service, wait for the process to exit, write
+// config.json and then the kept binary back with the same atomic writes the
+// update used, record the outcome and start the service. The record is
+// written before the start, so the agent it starts reports the rollback, not
+// the pending update. It returns updateRolledBack, or updateRollbackFailed
+// when a step failed.
+func (g *updateGuard) rollback(svc service.Service, reason string) updateResult {
 	g.logger.Warn(
 		"The updated agent failed verification; reinstalling the previous version",
 		"from", g.from,
@@ -273,7 +310,16 @@ func (g *updateGuard) rollback(svc service.Service, reason string) {
 	}
 	if err := waitForAgentProcessExit(g.logger, svc, g.fs, g.exePath, g.exitWait); err != nil {
 		g.fail(reason, "the updated agent did not exit: "+err.Error())
-		return
+		return updateRollbackFailed
+	}
+	// config.json first: the run saved its flags into it before it wrote the
+	// binary, and one of them - a --proxy-url, say - may be why the agent
+	// never subscribed, which reinstalling the binary alone would leave in
+	// place and blame on the release (sc-141247).
+	if err := g.restoreConfig(); err != nil {
+		g.fail(reason, "the previous configuration could not be written back: "+err.Error())
+		g.startUpdatedAgain(svc)
+		return updateRollbackFailed
 	}
 	if err := utils.WriteFileAtomic(
 		g.fs,
@@ -281,20 +327,20 @@ func (g *updateGuard) rollback(svc service.Service, reason string) {
 		g.previous,
 		utils.DefaultExecutableFileMod,
 	); err != nil {
-		g.fail(reason, "the previous version could not be written back: "+err.Error())
-		// The updated agent is still installed; starting it is better than
-		// leaving the endpoint with no agent running at all.
-		if err := svc.Start(); err != nil {
-			g.logger.Error("Failed to start the updated agent again", "error", err)
+		step := "the previous version could not be written back: " + err.Error()
+		if g.previousConfig != nil {
+			step += " (the previous configuration was)"
 		}
-		return
+		g.fail(reason, step)
+		g.startUpdatedAgain(svc)
+		return updateRollbackFailed
 	}
 	if err := g.record(agent.UpdateRolledBack, reason); err != nil {
 		g.logger.Warn("Failed to record the rollback", "error", err)
 	}
 	if err := svc.Start(); err != nil {
 		g.fail(reason, "the previous version was reinstalled but did not start: "+err.Error())
-		return
+		return updateRollbackFailed
 	}
 	g.logger.Error(
 		"Update rolled back: the updated agent failed verification and the previous version was reinstalled",
@@ -305,6 +351,16 @@ func (g *updateGuard) rollback(svc service.Service, reason string) {
 		"reason",
 		reason,
 	)
+	return updateRolledBack
+}
+
+// startUpdatedAgain starts the updated agent after the previous version could
+// not be written back: it is still installed, and running it is better than
+// leaving the endpoint with no agent at all.
+func (g *updateGuard) startUpdatedAgain(svc service.Service) {
+	if err := svc.Start(); err != nil {
+		g.logger.Error("Failed to start the updated agent again", "error", err)
+	}
 }
 
 // fail records and reports a rollback that could not be completed.

@@ -95,8 +95,12 @@ func main() {
 	updateContext, err := newUpdateContext(os.Args[1:], sys, domain, svcMgr, fs)
 	modeErrs["update"] = err
 	if err == nil {
-		// Run update routine
-		runUpdate(updateContext)
+		// Run update routine. Only --verify-update reports the outcome in
+		// the exit status (sc-141247); without it the run exits 0 as before.
+		result := runUpdate(updateContext)
+		if updateContext.VerifyUpdate {
+			os.Exit(result.exitCode())
+		}
 		return
 	}
 

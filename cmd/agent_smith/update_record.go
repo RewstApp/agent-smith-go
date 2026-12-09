@@ -78,6 +78,7 @@ func (svc *serviceContext) lastUpdateHealth() *mqtt.LastUpdateHealth {
 		To:      rec.To,
 		Outcome: string(rec.Outcome),
 		Reason:  rec.Reason,
+		Trigger: string(rec.Trigger),
 	}
 	if !rec.At.IsZero() {
 		h.At = rec.At.UTC().Format(time.RFC3339)

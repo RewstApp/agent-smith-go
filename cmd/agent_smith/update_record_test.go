@@ -41,6 +41,7 @@ func TestConfirmUpdate_ConfirmsAPendingUpdateToThisReleaseOnce(t *testing.T) {
 	pendingAt := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	writeRecord(t, dir, agent.LastUpdate{
 		From: "v1.11.0", To: version.Version, At: pendingAt, Outcome: agent.UpdatePending,
+		Trigger: agent.UpdateTriggerManual,
 	})
 	log := &lockedBuffer{}
 	logger := bufferLogger(log)
@@ -53,12 +54,12 @@ func TestConfirmUpdate_ConfirmsAPendingUpdateToThisReleaseOnce(t *testing.T) {
 	svc.confirmUpdate(logger)
 	rec, err := agent.ReadLastUpdate(dir)
 	if err != nil || rec == nil || rec.Outcome != agent.UpdateSucceeded || rec.From != "v1.11.0" ||
-		!rec.At.After(pendingAt) {
-		t.Fatalf("record %+v, %v; want updated, confirmed now", rec, err)
+		!rec.At.After(pendingAt) || rec.Trigger != agent.UpdateTriggerManual {
+		t.Fatalf("record %+v, %v; want updated, confirmed now, the trigger kept", rec, err)
 	}
 	h := svc.lastUpdateHealth()
 	if h == nil || h.Outcome != "updated" || h.From != "v1.11.0" || h.To != version.Version ||
-		h.At == "" {
+		h.At == "" || h.Trigger != "manual" {
 		t.Errorf("health %+v", h)
 	}
 
