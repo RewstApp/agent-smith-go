@@ -188,16 +188,18 @@ type Health struct {
 	LastUpdate *LastUpdateHealth `json:"last_update,omitempty"`
 }
 
-// LastUpdateHealth is the record of the last auto-update: the versions on
-// both sides, when it reached its outcome (RFC 3339) and the outcome -
+// LastUpdateHealth is the record of the last verified update: the versions
+// on both sides, when it reached its outcome (RFC 3339) and the outcome -
 // pending, updated, rolled_back or rollback_failed - with the reason for a
-// rollback.
+// rollback, and what started it: auto or manual (sc-141247), absent in a
+// record an older helper wrote.
 type LastUpdateHealth struct {
 	From    string `json:"from"`
 	To      string `json:"to"`
 	At      string `json:"at,omitempty"`
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason,omitempty"`
+	Trigger string `json:"trigger,omitempty"`
 }
 
 // sameLastUpdate compares two update records.

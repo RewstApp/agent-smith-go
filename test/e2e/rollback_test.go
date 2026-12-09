@@ -3,6 +3,7 @@
 package e2e
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,11 @@ import (
 // (--update-verify-seconds): long enough for a healthy agent to subscribe on
 // a slow runner, short enough to keep the scenario to a few minutes.
 const rollbackVerifySeconds = "20"
+
+// exitUpdateRolledBack is the status --update --verify-update exits with when
+// it rolled back (exitUpdateRolledBack in cmd/agent_smith/update.go), pinned
+// here as the literal scripts check for.
+const exitUpdateRolledBack = 3
 
 // TestUpdateRollback drives a real auto-update to a release that never
 // subscribes (sc-132989). The integration build runs with auto-updates on
@@ -118,6 +124,67 @@ func TestUpdateRollback(t *testing.T) {
 		}
 		if got := sha256File(t, h.ExePath()); got != itDigest {
 			t.Errorf("the installed executable changed after the skip: %s", got)
+		}
+	})
+
+	// sc-141247: the same release run by hand with --verify-update. The
+	// suite's hub is unreachable, so it never subscribes; the run must put
+	// back the integration build and the config.json it found, byte for
+	// byte, and say so in its exit status.
+	t.Run("ManualVerifyUpdateRollsBack", func(t *testing.T) {
+		configBefore, err := os.ReadFile(h.ConfigPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, code := h.UpdateExit(
+			h.Binary, true,
+			"--verify-update",
+			"--update-verify-seconds", rollbackVerifySeconds,
+			"--logging-level", "debug",
+		)
+		if code != exitUpdateRolledBack {
+			t.Fatalf("exit status %d, want %d (rolled back):\n%s", code, exitUpdateRolledBack, out)
+		}
+		for _, want := range []string{
+			"Verifying this update",
+			"it did not subscribe within " + rollbackVerifySeconds + "s",
+			"Update rolled back",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("the run's output lacks %q:\n%s", want, out)
+			}
+		}
+		h.WaitForServiceStatus("running", 2*time.Minute)
+		if got := sha256File(t, h.ExePath()); got != itDigest {
+			t.Errorf(
+				"the installed executable is %s, want the integration build %s back",
+				got,
+				itDigest,
+			)
+		}
+		configAfter, err := os.ReadFile(h.ConfigPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(configAfter, configBefore) {
+			t.Errorf(
+				"config.json after the rollback:\n%s\nwant it byte-identical to before:\n%s",
+				configAfter,
+				configBefore,
+			)
+		}
+		rec, err := agent.ReadLastUpdate(h.UpdatesDir())
+		if err != nil || rec == nil {
+			t.Fatalf("no update record: %v", err)
+		}
+		if rec.Outcome != agent.UpdateRolledBack || rec.Trigger != agent.UpdateTriggerManual ||
+			rec.From != itVersionTag || rec.To != tag {
+			t.Errorf(
+				"record %+v, want rolled_back from %s to %s with trigger manual",
+				rec,
+				itVersionTag,
+				tag,
+			)
 		}
 	})
 
