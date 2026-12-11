@@ -42,6 +42,13 @@ type serviceContext struct {
 	// case exhausted results are surfaced via log and plugin notification only.
 	spool *postbackSpool
 
+	// resultsConn is the connection cycle's MQTT client while the cycle is
+	// subscribed, which command results are published through when
+	// mqtt_results_topic is set (sc-143991). It is nil between cycles, so a
+	// result that finishes during a reconnect fails at once and waits on the
+	// postback retry schedule, then the spool, rather than on a dead client.
+	resultsConn atomic.Pointer[resultsClient]
+
 	// journal is the durable record of commands accepted from the broker but not
 	// yet finished. A message is written here before its MQTT acknowledgement is
 	// sent, so an ack means "durably accepted" rather than "buffered in memory",

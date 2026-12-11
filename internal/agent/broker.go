@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 // The command gateways the agent can connect to, selected by Device.Broker.
@@ -45,6 +46,96 @@ func (d Device) CommandTopic() string {
 		topic = DefaultMqttCommandTopic
 	}
 	return strings.ReplaceAll(topic, deviceIDPlaceholder, d.DeviceId)
+}
+
+// ResultsTopic is the topic command results are published to instead of
+// being POSTed (sc-143991): mqtt_results_topic with {device_id} substituted.
+// It is empty when results go over HTTPS: no results topic is set, or the
+// device connects to IoT Hub, which has no topic to publish them to (install
+// refuses that combination; see ValidateResultsTopic).
+func (d Device) ResultsTopic() string {
+	if !d.GenericBroker() || d.MqttResultsTopic == "" {
+		return ""
+	}
+	return strings.ReplaceAll(d.MqttResultsTopic, deviceIDPlaceholder, d.DeviceId)
+}
+
+// maxTopicBytes is the longest topic MQTT 3.1.1 can carry: its length is a
+// two-byte prefix.
+const maxTopicBytes = 65535
+
+// ValidateResultsTopic checks mqtt_results_topic; empty is valid. It needs
+// broker "mqtt", it cannot be set together with postback_url (both say where
+// results go), and once {device_id} is substituted it must be a topic a
+// client may publish to - not empty, valid UTF-8 without NUL, no + or #
+// wildcard, at most 65535 bytes - that the command subscription does not
+// match: the agent would receive each result it published as a command,
+// answer it, and receive that answer in turn, without end. Config mode
+// refuses an install that fails it; the service ignores a saved value that
+// fails it, with one Error, and posts results over HTTPS.
+func (d Device) ValidateResultsTopic() error {
+	if d.MqttResultsTopic == "" {
+		return nil
+	}
+	if !d.GenericBroker() {
+		return fmt.Errorf(
+			"mqtt_results_topic needs broker %q: Azure IoT Hub has no topic to publish results to",
+			BrokerMQTT,
+		)
+	}
+	if d.PostbackURL != "" {
+		return errors.New(
+			"postback_url and mqtt_results_topic both say where results go: set one",
+		)
+	}
+	topic := d.ResultsTopic()
+	switch {
+	case topic == "":
+		return errors.New("mqtt_results_topic is empty once {device_id} is substituted")
+	case !utf8.ValidString(topic) || strings.ContainsRune(topic, 0):
+		return fmt.Errorf("mqtt_results_topic %q is not a valid MQTT topic", topic)
+	case strings.ContainsAny(topic, "+#"):
+		return fmt.Errorf(
+			"mqtt_results_topic %q holds a wildcard (+ or #); a result is published to one topic",
+			topic,
+		)
+	case len(topic) > maxTopicBytes:
+		return fmt.Errorf(
+			"mqtt_results_topic is %d bytes; MQTT allows %d",
+			len(topic),
+			maxTopicBytes,
+		)
+	case TopicMatches(d.CommandTopic(), topic):
+		return fmt.Errorf(
+			"mqtt_results_topic %q is one the command subscription %q receives; the agent would read its own results as commands",
+			topic,
+			d.CommandTopic(),
+		)
+	}
+	return nil
+}
+
+// TopicMatches reports whether the MQTT topic filter matches topic, per MQTT
+// 3.1.1 section 4.7: + matches one level, a trailing # matches the level it
+// stands in and everything below it, including the parent ("a/#" matches
+// "a"). The rule that a wildcard at the first level does not match a topic
+// starting with $ is not applied, so a caller asking whether two topics can
+// meet errs on the side of yes.
+func TopicMatches(filter, topic string) bool {
+	f := strings.Split(filter, "/")
+	t := strings.Split(topic, "/")
+	for i, level := range f {
+		if level == "#" {
+			return true
+		}
+		if i >= len(t) {
+			return false
+		}
+		if level != "+" && level != t[i] {
+			return false
+		}
+	}
+	return len(f) == len(t)
 }
 
 // ValidateBroker checks the connection settings of the broker the device
