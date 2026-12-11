@@ -56,6 +56,11 @@ type Device struct {
 	// MqttCommandTopic is the topic commands arrive on; {device_id} is
 	// substituted. Empty selects DefaultMqttCommandTopic.
 	MqttCommandTopic string `json:"mqtt_command_topic,omitempty"`
+	// MqttResultsTopic, with a generic broker, is the topic every command
+	// result is published to at QoS 1 instead of being POSTed (sc-143991);
+	// {device_id} is substituted. Empty keeps the HTTPS postback. See
+	// ResultsTopic and ValidateResultsTopic.
+	MqttResultsTopic string `json:"mqtt_results_topic,omitempty"`
 	// MqttAllowInsecure permits a tcp:// or ws:// MqttBrokerURL.
 	MqttAllowInsecure bool `json:"mqtt_allow_insecure,omitempty"`
 

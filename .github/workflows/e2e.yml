@@ -2183,6 +2183,206 @@ jobs:
         with:
           mode: stop
 
+  # ---- Results over the generic broker instead of HTTPS (sc-143991) ----
+  # The agent is installed against the generic broker with mqtt_results_topic
+  # set and no rewst_engine_host at all, so a result can only reach the
+  # broker. A command's result arrives on the topic in its envelope at QoS 1
+  # and the stand-in engine receives no postback. Then the device is taken
+  # off the broker while a command runs: its result finds no connection, is
+  # spooled, and the flush publishes it once the device is back.
+  hermetic-results-topic:
+    permissions:
+      contents: read
+    needs: [build, build-integration-test, set-matrix]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.set-matrix.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up the hermetic scenario with results on the broker
+        timeout-minutes: 20
+        id: setup
+        uses: ./.github/actions/hermetic-setup
+        with:
+          os: ${{ matrix.os }}
+          binary: ${{ matrix.binary }}
+          org_id: ${{ vars.IT_ORG_ID }}
+          device_id: hermetic-${{ github.run_id }}-${{ matrix.os }}-results-topic
+          service: ${{ matrix.service }}
+          log_file: ${{ matrix.log_file }}
+          generic: "true"
+          config_json: "true"
+          results_topic: hermetic/{device_id}/results
+
+      - name: Assert the agent named its results topic
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-contains
+        with:
+          log_file: ${{ matrix.log_file }}
+          patterns: |
+            Command results are published to the broker: topic=hermetic/${{ steps.setup.outputs.device_id }}/results qos=1
+
+      - name: Run a command whose result goes to the broker
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          COUNT: "1"
+          SCENARIO: quick
+          POST_ID_PREFIX: results-topic
+
+      - name: Assert the result arrived on the topic and was not posted
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-results-topic
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: hermetic/${{ steps.setup.outputs.device_id }}/results
+          POST_ID: results-topic-1
+          OUTPUT_CONTAINS: ok
+          TIMEOUT_SECONDS: "120"
+
+      - name: Baseline "Executing commands" before the held command
+        id: bl_executing
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Executing commands"
+
+      - name: Baseline "Postback result spooled for later delivery"
+        id: bl_spooled
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Postback result spooled for later delivery"
+
+      - name: Baseline "Subscribed to messages" before the device leaves
+        id: bl_subscribed
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Subscribed to messages"
+
+      - name: Run a command that is still running when the device leaves
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          COUNT: "1"
+          SCENARIO: results_held
+          POST_ID_PREFIX: results-spooled
+
+      - name: Wait for the held command to start
+        timeout-minutes: 5
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Executing commands
+          baseline_count: ${{ steps.bl_executing.outputs.count }}
+          max_attempts: "60"
+          interval_seconds: "1"
+
+      - name: Take the device off the broker while the command runs
+        timeout-minutes: 5
+        uses: ./.github/actions/stub-broker
+        with:
+          mode: offline
+          engine_url: ${{ steps.setup.outputs.engine_url }}
+          device_id: ${{ steps.setup.outputs.device_id }}
+          offline_seconds: "600"
+
+      - name: Wait for the result to be spooled with no broker to take it
+        timeout-minutes: 5
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Postback result spooled for later delivery
+          baseline_count: ${{ steps.bl_spooled.outputs.count }}
+          max_attempts: "60"
+          interval_seconds: "2"
+
+      - name: Assert nothing reached the topic while the device was away
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-results-topic
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: hermetic/${{ steps.setup.outputs.device_id }}/results
+          POST_ID: results-spooled-1
+          ABSENT: "true"
+          TIMEOUT_SECONDS: "0"
+
+      - name: Bring the device back to the broker
+        timeout-minutes: 5
+        uses: ./.github/actions/stub-broker
+        with:
+          mode: online
+          engine_url: ${{ steps.setup.outputs.engine_url }}
+          device_id: ${{ steps.setup.outputs.device_id }}
+
+      - name: Wait for the agent to subscribe again
+        timeout-minutes: 6
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Subscribed to messages
+          baseline_count: ${{ steps.bl_subscribed.outputs.count }}
+          max_attempts: "120"
+          interval_seconds: "2"
+
+      - name: Assert the spool flush published the held command's result
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-results-topic
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: hermetic/${{ steps.setup.outputs.device_id }}/results
+          POST_ID: results-spooled-1
+          OUTPUT_CONTAINS: held
+          TIMEOUT_SECONDS: "120"
+
+      - name: Assert the flush logged the delivery
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-contains
+        with:
+          log_file: ${{ matrix.log_file }}
+          patterns: |
+            Postback spool flushed: delivered=1
+            Result published: post_id=results-spooled-1 topic=hermetic/${{ steps.setup.outputs.device_id }}/results
+
+      - name: Dump agent log on failure
+        if: failure()
+        uses: ./.github/actions/dump-agent-log
+        with:
+          log_file: ${{ matrix.log_file }}
+
+      - name: Stop stub config endpoint
+        timeout-minutes: 15
+        if: always()
+        uses: ./.github/actions/stub-config
+        with:
+          mode: stop
+
+      - name: Stop stub broker and engine
+        timeout-minutes: 15
+        if: always()
+        uses: ./.github/actions/stub-broker
+        with:
+          mode: stop
+
   e2e-go:
     permissions:
       contents: read

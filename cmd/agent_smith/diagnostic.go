@@ -708,6 +708,34 @@ func runEngineTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 		dprintln("    Ensure the agent has been configured and config.json exists.")
 		return
 	}
+	// Results published to the broker (sc-143991) never reach the engine
+	// host: the broker check covers their path, and the diagnostic never
+	// publishes. A results topic the service would ignore is named, and the
+	// HTTPS path it falls back to is checked as usual.
+	if target.Device.MqttResultsTopic != "" {
+		if err := target.Device.ValidateResultsTopic(); err != nil {
+			report(checkResult{
+				Name:     checkEngineResultsTopic,
+				OK:       false,
+				Advisory: true,
+				Detail: fmt.Sprintf(
+					"mqtt_results_topic is invalid and is ignored; results are posted over HTTPS: %v",
+					err,
+				),
+			})
+		} else {
+			topic := target.Device.ResultsTopic()
+			report(checkResult{
+				Name:     checkEngineResultsTopic,
+				OK:       true,
+				Advisory: true,
+				Detail:   "Results go to the broker topic " + topic,
+				Fields:   map[string]any{"topic": topic},
+			})
+			reportSpool(target, now)
+			return
+		}
+	}
 	if strings.TrimSpace(target.Device.RewstEngineHost) == "" &&
 		strings.TrimSpace(target.Device.PostbackURL) == "" {
 		printResult(
@@ -773,6 +801,21 @@ func runEngineTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 		reachable.Fields["status"] = r.status
 	}
 	report(reachable)
+	reportSpool(target, now)
+	if r.headErr == nil {
+		return
+	}
+	dprintln()
+	dprintln("    Troubleshooting tips:")
+	dprintln("    - Every command result is posted to this host; until it is reachable they spool")
+	dprintln("    - Check firewall and proxy rules for outbound HTTPS to", r.hostPort)
+	dprintln("    - Verify DNS resolution for", r.host)
+	dprintln("    - Set proxy_url (--proxy-url on --update) if egress needs a proxy")
+}
+
+// reportSpool reports the postback spool's size and oldest entry beside the
+// results path, so "unreachable" and "results piling up" appear together.
+func reportSpool(target agentInfo, now time.Time) {
 	spool := filepath.Join(target.DataDir, "postback_spool")
 	state := readSpoolState(spool)
 	spoolFields := map[string]any{"waiting": state.count}
@@ -785,15 +828,6 @@ func runEngineTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 		Detail: "Postback spool: " + state.summary(spool, now),
 		Fields: spoolFields,
 	})
-	if r.headErr == nil {
-		return
-	}
-	dprintln()
-	dprintln("    Troubleshooting tips:")
-	dprintln("    - Every command result is posted to this host; until it is reachable they spool")
-	dprintln("    - Check firewall and proxy rules for outbound HTTPS to", r.hostPort)
-	dprintln("    - Verify DNS resolution for", r.host)
-	dprintln("    - Set proxy_url (--proxy-url on --update) if egress needs a proxy")
 }
 
 // engineResult is what the engine check found: the proxy in effect, each
