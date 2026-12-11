@@ -29,9 +29,9 @@ func ResultEnvelope(postID string, result []byte) []byte {
 	if !json.Valid(body) {
 		body, _ = json.Marshal(string(result))
 	}
-	out := make([]byte, 0, len(`{"post_id":,"result":}`)+len(id)+len(body))
-	out = append(out, `{"post_id":`...)
-	out = append(out, id...)
+	// append grows the slice itself: no size is computed here that could
+	// overflow on a huge body.
+	out := append([]byte(`{"post_id":`), id...)
 	out = append(out, `,"result":`...)
 	out = append(out, body...)
 	return append(out, '}')
