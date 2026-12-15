@@ -45,6 +45,11 @@ type updateContext struct {
 	// off by leaving the flag out.
 	LogCompress         bool
 	LogCompressProvided bool
+	// VerifyUpdate makes a manual run wait for the updated agent to
+	// subscribe, reinstall the previous binary and config.json when it does
+	// not, and exit non-zero unless it did (sc-141247). Not saved; the
+	// helper the auto-updater starts is verified without it.
+	VerifyUpdate bool
 
 	Sys    agent.SystemInfoProvider
 	Domain agent.DomainInfoProvider
@@ -99,6 +104,13 @@ func newUpdateFlagSet(params *updateContext) *flag.FlagSet {
 	bindReleaseChannelFlag(fs, &params.ReleaseChannel, "")
 	bindUpdateWindowFlag(fs, &params.UpdateWindow)
 	bindLogCompressFlag(fs, &params.LogCompress)
+	fs.BoolVar(
+		&params.VerifyUpdate,
+		"verify-update",
+		false,
+		"Wait for the updated agent to subscribe; when it does not, reinstall the previous "+
+			"version and config.json and exit non-zero (exit 0 only once it subscribed)",
+	)
 	fs.StringVar(
 		&params.ServiceUsername,
 		"service-username",

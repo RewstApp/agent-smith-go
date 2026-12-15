@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/RewstApp/agent-smith-go/internal/agent"
 	"github.com/RewstApp/agent-smith-go/internal/service"
@@ -13,7 +14,72 @@ import (
 	"github.com/RewstApp/agent-smith-go/internal/version"
 )
 
-func runUpdate(params *updateContext) {
+// updateResult is how a run of --update ended. --verify-update makes it the
+// exit status (updateResult.exitCode, sc-141247); a run without the flag
+// exits 0 whatever it is, as it always has.
+type updateResult int
+
+const (
+	// updateInstalled: the new release is installed and started and, when
+	// the run verified it, subscribed.
+	updateInstalled updateResult = iota
+	// updateNotApplied: the run failed before the new release was in place.
+	// The installed binary is the one that was there before, and so is
+	// config.json in a verified run.
+	updateNotApplied
+	// updateRolledBack: the new release failed verification, and the
+	// previous binary and config.json were reinstalled and started.
+	updateRolledBack
+	// updateRollbackFailed: the run changed the installation and could not
+	// put it back; the log and last_update.json name the step.
+	updateRollbackFailed
+	// updateStartFailed: an unverified run installed the new release but
+	// could not start it. A verified run rolls back instead.
+	updateStartFailed
+)
+
+// The exit statuses of --update --verify-update (sc-141247). 2 is left out:
+// the Go runtime exits 2 when it panics, and a crash must not read as a
+// clean rollback.
+const (
+	exitUpdateNotApplied     = 1
+	exitUpdateRolledBack     = 3
+	exitUpdateRollbackFailed = 4
+)
+
+// exitCode is the status --verify-update exits with: 0 only when the updated
+// agent subscribed.
+func (r updateResult) exitCode() int {
+	switch r {
+	case updateInstalled:
+		return 0
+	case updateNotApplied:
+		return exitUpdateNotApplied
+	case updateRolledBack:
+		return exitUpdateRolledBack
+	default:
+		return exitUpdateRollbackFailed
+	}
+}
+
+// verifyWindowFor is how long a --verify-update run will wait for the agent
+// to subscribe, for its opening line: the --update-verify-seconds it was
+// given, else the saved config's, else the default. The wait itself uses the
+// config as the run rewrites it, which comes to the same.
+func verifyWindowFor(params *updateContext, configPath string) time.Duration {
+	var device agent.Device
+	if data, err := params.FS.ReadFile(configPath); err == nil {
+		if err := json.Unmarshal(data, &device); err != nil {
+			device = agent.Device{}
+		}
+	}
+	if params.Tuning.UpdateVerifySeconds != tuningFlagUnset {
+		device.UpdateVerifySeconds = tuningPtr(params.Tuning.UpdateVerifySeconds)
+	}
+	return device.ResolvedUpdateVerifyTimeout()
+}
+
+func runUpdate(params *updateContext) updateResult {
 	logger := utils.ConfigureLogger("agent_smith", os.Stdout, utils.Default)
 
 	// Show header
@@ -24,7 +90,7 @@ func runUpdate(params *updateContext) {
 	svc, err := params.ServiceManager.Open(name)
 	if err != nil {
 		logger.Error("Failed to open service", "name", name, "error", err)
-		return
+		return updateNotApplied
 	}
 	defer func() {
 		if svc == nil {
@@ -78,22 +144,42 @@ func runUpdate(params *updateContext) {
 	)
 	if err != nil {
 		logger.Error("Failed to read paths", "error", err)
-		return
+		return updateNotApplied
 	}
 	agentExecutablePath := pathsData.AgentExecutablePath
 
 	// An update the auto-updater started is verified and rolled back when the
-	// new release does not subscribe (sc-132989), so the binary it replaces is
-	// kept first, while the service is still running: a copy that cannot be
-	// kept aborts the update before anything is stopped. An update run by
-	// hand is not: whoever ran it sees its outcome, it may reinstall the
-	// version already running, and it is how an agent whose connection is
-	// broken for other reasons gets repaired.
+	// new release does not subscribe (sc-132989), and so is one run by hand
+	// with --verify-update (sc-141247), so the binary it replaces is kept
+	// first, while the service is still running: a copy that cannot be kept
+	// aborts the update before anything is stopped. Without the flag an
+	// update run by hand is not verified: it may reinstall the version
+	// already running, and it is how an agent whose connection is broken for
+	// other reasons gets repaired.
 	var guard *updateGuard
+	var trigger agent.UpdateTrigger
 	updatesDir := params.resolvedUpdatesDir()
 	if self, err := params.FS.Executable(); err == nil &&
 		agent.IsDownloadedInstaller(self, updatesDir) {
-		guard, err = keepPreviousExecutable(logger, params.FS, updatesDir, agentExecutablePath)
+		trigger = agent.UpdateTriggerAuto
+	} else if params.VerifyUpdate {
+		trigger = agent.UpdateTriggerManual
+		window := verifyWindowFor(params, pathsData.ConfigFilePath)
+		logger.Info(
+			"Verifying this update: once the service starts, the run waits for the updated agent "+
+				"to subscribe and reinstalls the previous version and config.json when it does not",
+			"window", window,
+			"timeout_to_allow", window+updateVerifyRunMargin,
+		)
+	}
+	if trigger != "" {
+		guard, err = keepPreviousExecutable(
+			logger,
+			params.FS,
+			updatesDir,
+			agentExecutablePath,
+			trigger,
+		)
 		if err != nil {
 			logger.Error("Failed to keep the installed agent for a rollback", "error", err)
 			logger.Error(
@@ -102,7 +188,7 @@ func runUpdate(params *updateContext) {
 				"agent_executable", "not modified",
 				"config_file", "not modified",
 			)
-			return
+			return updateNotApplied
 		}
 		guard.exitWait = params.exitWait
 		if params.guardHook != nil {
@@ -127,7 +213,7 @@ func runUpdate(params *updateContext) {
 				"agent_executable", "not modified",
 				"config_file", "not modified",
 			)
-			return
+			return updateNotApplied
 		}
 		stopped = true
 	}
@@ -162,7 +248,7 @@ func runUpdate(params *updateContext) {
 			"agent_executable", "not modified",
 			"config_file", "not modified",
 		)
-		return
+		return updateNotApplied
 	}
 
 	// Read and parse the config file
@@ -170,7 +256,10 @@ func runUpdate(params *updateContext) {
 	configFileBytes, err := params.FS.ReadFile(configFilePath)
 	if err != nil {
 		logger.Error("Failed to load config", "error", err)
-		return
+		return updateNotApplied
+	}
+	if guard != nil {
+		guard.keepConfig(configFilePath, configFileBytes)
 	}
 
 	// Decode the config file
@@ -178,7 +267,7 @@ func runUpdate(params *updateContext) {
 	err = json.Unmarshal(configFileBytes, &device)
 	if err != nil {
 		logger.Error("Failed to decode config", "error", err)
-		return
+		return updateNotApplied
 	}
 
 	// Migrate the data directory to owner-only permissions for installations
@@ -280,7 +369,21 @@ func runUpdate(params *updateContext) {
 	configBytes, err := json.MarshalIndent(device, "", "  ")
 	if err != nil {
 		logger.Error("Failed to print config file", "error", err)
-		return
+		return updateNotApplied
+	}
+
+	// The executable is read before config.json is written, so a run that
+	// cannot read itself fails with nothing changed.
+	execFilePath, err := params.FS.Executable()
+	if err != nil {
+		logger.Error("Failed to get executable", "error", err)
+		return updateNotApplied
+	}
+
+	execFileBytes, err := params.FS.ReadFile(execFilePath)
+	if err != nil {
+		logger.Error("Failed to read executable file", "error", err)
+		return updateNotApplied
 	}
 
 	// Written atomically: a config file truncated by a failed write would leave
@@ -290,23 +393,10 @@ func runUpdate(params *updateContext) {
 	err = utils.WriteFileAtomic(params.FS, configFilePath, configBytes, utils.SecureFileMode)
 	if err != nil {
 		logger.Error("Failed to save config", "error", err)
-		return
+		return updateNotApplied
 	}
 
 	logger.Info("Configuration successfully updated", "path", configFilePath)
-
-	// Copy the agent executable
-	execFilePath, err := params.FS.Executable()
-	if err != nil {
-		logger.Error("Failed to get executable", "error", err)
-		return
-	}
-
-	execFileBytes, err := params.FS.ReadFile(execFilePath)
-	if err != nil {
-		logger.Error("Failed to read executable file", "error", err)
-		return
-	}
 
 	// Written atomically so a failure here leaves the installed binary exactly as
 	// it was: the endpoint keeps running the old agent rather than a truncated
@@ -319,7 +409,21 @@ func runUpdate(params *updateContext) {
 	)
 	if err != nil {
 		logger.Error("Failed to create agent executable", "error", err)
-		return
+		// The binary is untouched (the write is atomic). A verified run puts
+		// config.json back too, so the agent restarted below runs exactly as
+		// it did before (sc-141247).
+		if guard != nil {
+			if err := guard.restoreConfig(); err != nil {
+				logger.Error(
+					"Failed to put config.json back; the previous agent restarts with the new one",
+					"path", configFilePath,
+					"error", err,
+				)
+				return updateRollbackFailed
+			}
+			logger.Info("Configuration put back as it was", "path", configFilePath)
+		}
+		return updateNotApplied
 	}
 
 	logger.Info("Agent installed to", "path", agentExecutablePath)
@@ -338,7 +442,14 @@ func runUpdate(params *updateContext) {
 
 		if err := svc.Delete(); err != nil {
 			logger.Error("Failed to delete service", "service", name, "error", err)
-			return
+			if guard != nil {
+				// The registration is intact but the new release is in place:
+				// a verified run reinstalls the previous one rather than
+				// starting the new one unverified.
+				completed = true
+				return guard.rollback(svc, "the service could not be re-registered: "+err.Error())
+			}
+			return updateStartFailed
 		}
 		if err := svc.Close(); err != nil {
 			logger.Error("Failed to close service handle", "error", err)
@@ -373,7 +484,14 @@ func runUpdate(params *updateContext) {
 		})
 		if err != nil {
 			logger.Error("Failed to create service", "service", name, "error", err)
-			return
+			if guard != nil {
+				guard.fail(
+					"the service could not be registered again: "+err.Error(),
+					"no service is left to reinstall the previous version into",
+				)
+				return updateRollbackFailed
+			}
+			return updateStartFailed
 		}
 		svc = newSvc
 		logger.Info("Service re-registered", "service", name)
@@ -386,7 +504,19 @@ func runUpdate(params *updateContext) {
 		guard.window = device.ResolvedUpdateVerifyTimeout()
 		if err := guard.markPending(); err != nil {
 			// The service confirms the pending record; without one it cannot,
-			// and the wait would roll back a release that works.
+			// and the wait would roll back a release that works. The
+			// auto-updater's helper goes ahead unverified; a run asked to
+			// verify cannot, so it puts the previous version back.
+			if guard.trigger == agent.UpdateTriggerManual {
+				logger.Error(
+					"Failed to record the pending update; it cannot be verified",
+					"error", err,
+				)
+				return guard.rollback(
+					svc,
+					"the update could not be recorded for verification: "+err.Error(),
+				)
+			}
 			logger.Warn(
 				"Failed to record the pending update; it will not be verified",
 				"error", err,
@@ -398,22 +528,22 @@ func runUpdate(params *updateContext) {
 	err = svc.Start()
 	if err != nil {
 		if guard != nil {
-			guard.rollback(svc, "it did not start: "+err.Error())
-			return
+			return guard.rollback(svc, "it did not start: "+err.Error())
 		}
 		logger.Error(
 			"Failed to start service; the endpoint is offline",
 			"service", name,
 			"error", err,
 		)
-		return
+		return updateStartFailed
 	}
 
 	logger.Info("Service started")
 	if guard == nil {
-		return
+		return updateInstalled
 	}
 	if ok, reason := guard.verify(svc); !ok {
-		guard.rollback(svc, reason)
+		return guard.rollback(svc, reason)
 	}
+	return updateInstalled
 }
