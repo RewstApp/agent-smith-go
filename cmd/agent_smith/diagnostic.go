@@ -1458,6 +1458,9 @@ func printLastUpdate(u *mqtt.LastUpdateHealth) {
 		return
 	}
 	line := fmt.Sprintf("    last update: %s -> %s outcome=%s", u.From, u.To, u.Outcome)
+	if u.Trigger != "" {
+		line += " trigger=" + u.Trigger
+	}
 	if u.At != "" {
 		line += " at=" + u.At
 	}

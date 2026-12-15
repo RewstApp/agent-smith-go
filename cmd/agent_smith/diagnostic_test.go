@@ -1619,6 +1619,15 @@ func TestPrintLastUpdate(t *testing.T) {
 			"last update: v1.11.0 -> v1.12.0 outcome=rolled_back at=2026-11-30T10:05:00Z " +
 				`reason="it did not subscribe within 5m0s"`,
 		},
+		{
+			&mqtt.LastUpdateHealth{
+				From: "v1.12.0", To: "v1.13.0", At: "2026-12-09T10:05:00Z",
+				Outcome: "rolled_back", Reason: "it did not subscribe within 20s",
+				Trigger: "manual",
+			},
+			"last update: v1.12.0 -> v1.13.0 outcome=rolled_back trigger=manual " +
+				`at=2026-12-09T10:05:00Z reason="it did not subscribe within 20s"`,
+		},
 	}
 	for _, tc := range cases {
 		sections, _ := captureDiagnostic(t)

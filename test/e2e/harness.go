@@ -37,6 +37,7 @@ package e2e
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -188,18 +189,40 @@ func (h *Harness) Install(extra ...string) string {
 // scenario needs it; false passes --no-auto-updates.
 func (h *Harness) Update(binary string, autoUpdates bool, extra ...string) string {
 	h.t.Helper()
-	args := []string{"--update", "--org-id", h.OrgID}
-	if !autoUpdates {
-		args = append(args, "--no-auto-updates")
-	}
-	args = append(args, h.tokenArgs()...)
-	args = append(args, extra...)
-	out, _, err := h.Run(binary, args...)
+	out, _, err := h.Run(binary, h.updateArgs(autoUpdates, extra)...)
 	if err != nil {
 		h.t.Fatalf("update with %s failed: %v\n%s", filepath.Base(binary), err, out)
 	}
 	h.WaitForServiceStatus("running", 2*time.Minute)
 	return out
+}
+
+// UpdateExit runs the same --update and returns its output and exit status
+// rather than failing the test on a non-zero one, for a run that reports its
+// outcome through the status (--verify-update, sc-141247). It fails the test
+// only when the run did not reach an exit status, and does not wait for the
+// service.
+func (h *Harness) UpdateExit(binary string, autoUpdates bool, extra ...string) (string, int) {
+	h.t.Helper()
+	out, _, err := h.Run(binary, h.updateArgs(autoUpdates, extra)...)
+	var exitErr *exec.ExitError
+	switch {
+	case err == nil:
+		return out, 0
+	case errors.As(err, &exitErr):
+		return out, exitErr.ExitCode()
+	}
+	h.t.Fatalf("update with %s did not exit: %v\n%s", filepath.Base(binary), err, out)
+	return out, -1
+}
+
+func (h *Harness) updateArgs(autoUpdates bool, extra []string) []string {
+	args := []string{"--update", "--org-id", h.OrgID}
+	if !autoUpdates {
+		args = append(args, "--no-auto-updates")
+	}
+	args = append(args, h.tokenArgs()...)
+	return append(args, extra...)
 }
 
 // Uninstall runs the release binary's uninstall and marks the installation gone

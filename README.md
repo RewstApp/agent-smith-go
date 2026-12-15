@@ -47,7 +47,8 @@ rewst_agent_config.win.exe --org-id YOUR_ORG_ID --config-url CONFIG_URL --config
 - `--mqtt-qos`: MQTT subscription QoS level (`0` = at-most-once, `1` = at-least-once). Defaults to `1` when omitted. Azure IoT Hub does not support QoS 2.
 - `--health-report-interval-seconds`: how often a changed fleet-health object is re-published to the device twin (default `60`; see "Fleet Health in the Device Twin"). IoT Hub only: with your own MQTT broker there is no twin and only `health.json` is kept.
 - `--command-heartbeat-seconds`: how often a running command's progress is published to the device twin (default `30`; see "Progress heartbeats for running commands"). IoT Hub only, like the health interval.
-- `--update-verify-seconds`: how long an auto-update waits for the new release to subscribe before it reinstalls the previous one (default `300`; see "Rolling back a failed update").
+- `--update-verify-seconds`: how long a verified update - an auto-update, or `--update --verify-update` - waits for the new release to subscribe before it reinstalls the previous one (default `300`; see "Rolling back a failed update").
+- `--verify-update` (`--update` only, not saved): wait for the updated agent to subscribe, reinstall the previous version and `config.json` when it does not, and exit `0` only once it has subscribed (`1` nothing changed, `3` rolled back, `4` the rollback failed). See "Verifying a manual update" under "Rolling back a failed update".
 - `--postback-url`: an `https://` URL with one `{post_id}` the command results are posted to, e.g. `https://results.example.com/agent-smith/{post_id}`, instead of `https://{rewst_engine_host}/webhooks/custom/action/{post_id}` (see step 6, "The result postback"). On `--update` it changes only when given, and `--postback-url ""` restores the default.
 - `--proxy-url`: an HTTP proxy every outbound connection goes through, e.g. `http://user:pass@proxy:3128` (default: `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` from the environment; on `--update` an empty value removes a saved one; see "Connecting Through an Outbound Proxy").
 
@@ -566,6 +567,17 @@ Once installed, the agent can be updated and configured using the config executa
 
 ```bash
 ./rewst_agent_config --org-id YOUR_ORG_ID --update --logging-level info --syslog --disable-agent-postback --no-auto-updates --mqtt-qos 1
+```
+
+An `--update` run by hand returns as soon as the service starts and exits `0`
+whether or not the updated agent works. Add `--verify-update` to have it wait
+for the agent to subscribe, roll back when it does not, and report the outcome
+in its exit status - for a script or an RMM pushing a release to many
+endpoints. See "Verifying a manual update" under "Rolling back a failed
+update".
+
+```bash
+./rewst_agent_config --org-id YOUR_ORG_ID --update --verify-update
 ```
 
 ## Service Mode
@@ -2017,7 +2029,7 @@ reports a `health` object, assembled from the counters it already keeps:
   "process":  { "rss_bytes": 31457280, "cpu_seconds": 41.27, "goroutines": 38, "threads": 14, "open_files": 19 },
   "update":   { "available": true, "version": "v1.11.0", "window": "22:00-04:00",
                 "window_opens_at": "2026-11-20T22:00:00+08:00", "checked_at": "2026-11-20T06:12:09Z" },
-  "last_update": { "from": "v1.10.0", "to": "v1.10.1", "at": "2026-11-18T22:03:41Z", "outcome": "updated" }
+  "last_update": { "from": "v1.10.0", "to": "v1.10.1", "at": "2026-11-18T22:03:41Z", "outcome": "updated", "trigger": "auto" }
 }
 ```
 
@@ -2084,15 +2096,18 @@ version=... window="..." waiting until ... checked_at=...`. `skipped: true`
 marks a release an auto-update to was rolled back from, which is not installed
 again (sc-132989).
 
-`last_update` (sc-132989) is how the last auto-update ended: the versions on
-both sides (`from`, `to`), when it reached its outcome (`at`), and the
+`last_update` (sc-132989) is how the last verified update ended: the versions
+on both sides (`from`, `to`), when it reached its outcome (`at`), and the
 `outcome` itself - `pending` while the update helper waits for the new release
 to subscribe, `updated` once it has, `rolled_back` when the helper reinstalled
 the previous release, `rollback_failed` when it could not - with the `reason`
-for a rollback. It is absent until an auto-update has been recorded on the
-endpoint, and a change to it is a change the reporter publishes. See "Rolling
-back a failed update". `--diagnostic`'s Fleet Health prints it as `last update:
-<from> -> <to> outcome=... at=... reason="..."`.
+for a rollback, and what started the update: `trigger` is `auto` for the
+auto-updater and `manual` for `--update --verify-update` (sc-141247; absent in
+a record an older release wrote). It is absent until a verified update has
+been recorded on the endpoint, and a change to it is a change the reporter
+publishes. See "Rolling back a failed update". `--diagnostic`'s Fleet Health
+prints it as `last update: <from> -> <to> outcome=... trigger=... at=...
+reason="..."`.
 
 The object is published after every successful subscribe and then re-checked
 every `health_report_interval_seconds` (default 60; `--health-report-interval-seconds`
@@ -2656,13 +2671,19 @@ The helper the auto-updater starts now does this:
    restart a crashed service, and systemd stops after its start limit).
 4. **Rolls back when the wait fails**, or when the new release does not
    start at all. It stops the service, waits for the process to exit (the
-   same bounded wait the update uses), writes the kept binary back with the
-   same atomic write, records `outcome: rolled_back` with the reason, and
-   starts the service. It logs one Error naming both versions:
+   same bounded wait the update uses), writes `config.json` back as the
+   update found it and then the kept binary, with the same atomic writes,
+   records `outcome: rolled_back` with the reason, and starts the service.
+   The configuration goes back too (since sc-141247) because the update saves
+   its flags into it before it swaps the binary, and a saved flag - a
+   `--proxy-url` that does not work, say - can be why the agent never
+   subscribed; reinstalling only the binary would leave the endpoint offline
+   and blame the release. It logs one Error naming both versions:
    `Update rolled back: the updated agent failed verification and the previous version was reinstalled: from=v1.11.0 to=v1.12.0 reason="it did not subscribe within 5m0s"`.
    If a step of the rollback itself fails, the record says `rollback_failed`
-   with the step. If the previous binary could not be written back, the new
-   release is started again rather than leaving no agent running.
+   with the step. If the previous configuration or binary could not be
+   written back, the new release is started again rather than leaving no
+   agent running.
 
 The auto-updater then **skips the release it rolled back from**. When its
 next check finds the same tag, it logs
@@ -2673,19 +2694,18 @@ record that cannot be read is a Warn and no skip, so a corrupt file cannot
 strand an endpoint on its version.
 
 The outcome is in the device twin as `health.last_update`
-(`{"from", "to", "at", "outcome", "reason"}`; see "Fleet Health in the Device
-Twin") and in `--diagnostic`'s Fleet Health as `last update: v1.11.0 -> v1.12.0
-outcome=rolled_back at=... reason="..."`.
+(`{"from", "to", "at", "outcome", "reason", "trigger"}`; see "Fleet Health in
+the Device Twin") and in `--diagnostic`'s Fleet Health as `last update:
+v1.11.0 -> v1.12.0 outcome=rolled_back trigger=auto at=... reason="..."`.
 
 Limits:
 
-- **Only auto-updates are verified.** The helper knows the auto-updater
-  started it because it runs from the agent's own updates directory under the
-  name the download gives it; an older agent passes it nothing that says so.
-  An `--update` run by hand is not verified. Whoever ran it sees its outcome,
-  it may reinstall the version already running, and it is how an agent whose
-  connection is broken for other reasons gets repaired (a new `--proxy-url`,
-  say).
+- **A manual update is verified only with `--verify-update`.** The helper
+  knows the auto-updater started it because it runs from the agent's own
+  updates directory under the name the download gives it. Without the flag a
+  run by hand is not verified: it may reinstall the version already running,
+  and it is how an agent whose connection is broken for other reasons gets
+  repaired (a new `--proxy-url`, say).
 - **A device that cannot reach the hub at all rolls back too.** The helper
   cannot tell a release that cannot subscribe from a network that will not
   let any release subscribe. Such a device stays on its version and skips
@@ -2714,6 +2734,62 @@ exits at once, but the helper is the downloaded binary itself, so a binary
 that cannot run cannot install anything. A release that cannot subscribe fails
 the same check. The unit tests cover a release that keeps stopping, one that
 stays stopped, one that does not start, and every way a rollback can fail.
+
+#### Verifying a manual update
+
+An `--update` run by hand - by an operator, an RMM script or a Rewst
+workflow - is not verified unless you ask: it returns as soon as the service
+starts and exits `0` even when the updated agent never connects. Fleets with
+auto-updates off (`--no-auto-updates`, `disable_auto_updates`) push releases
+this way, often to many endpoints at once, and an agent that never subscribes
+cannot receive the command that would fix it. Add `--verify-update` (sc-141247)
+and the run does what the auto-updater's helper does: it keeps the installed
+binary, records the update as pending (`"trigger": "manual"`), waits up to
+`update_verify_seconds` for the new agent to subscribe - `--update-verify-seconds`
+on the same command line sets it for this run and saves it - and, when it does
+not, reinstalls the previous binary and `config.json` and starts it. The flag
+itself is not saved.
+
+The exit status says how it ended:
+
+| Status | Meaning |
+|--------|---------|
+| `0` | The updated agent subscribed. |
+| `1` | The update failed before anything changed (or the command line was refused); the installation is as it was. |
+| `3` | The update was rolled back: the previous binary and `config.json` were reinstalled and started. The `Update rolled back` line gives the reason, usually that the agent did not subscribe within the window. |
+| `4` | The rollback could not be completed; the log and `last_update.json` name the step. |
+
+`2` is not used: it is the Go runtime's status for a crash, which must not
+read as a clean rollback. Without `--verify-update` the run behaves as before
+and exits `0`.
+
+The opening lines say how long the run may take:
+`Verifying this update: ... window=5m0s timeout_to_allow=10m0s`. On success the
+wait is seconds; on failure it is the window plus the rollback. Give the
+command at least the window plus five minutes - up to two for the old agent to
+exit before the swap, up to two for the updated one to exit in a rollback, and
+a margin. A timeout that kills the run between the rollback's stop and its
+start leaves the endpoint with no agent running.
+
+It is opt-in because the run waits, because some manual updates can never
+subscribe (preparing a machine image offline, or installing a build to
+troubleshoot a connection problem), and because every existing script would
+otherwise see a new exit status and a longer run. A manual rollback skips the
+release like an automatic one: an endpoint with auto-updates on does not
+install that release again until a newer one ships.
+
+**Proven end to end by** `TestUpdateRollback`'s `ManualVerifyUpdateRollsBack`
+subtest: after the auto-update scenario it runs the release build by hand with
+`--update --verify-update --update-verify-seconds 20 --logging-level debug`,
+which cannot subscribe to the suite's unreachable hub either, and asserts the
+exit status is `3`, the installed executable and `config.json` are
+byte-identical to before the run, and the record says `rolled_back` with
+`trigger: manual`. The unit tests also cover a verified manual update that
+subscribes, a binary that cannot be written (`config.json` is put back and the
+run exits `1`), a pending record that cannot be written, a service that cannot
+be re-registered for `--service-username`, and a rollback whose configuration
+or binary cannot be written back.
+
 
 ### Capped and Jittered Auto-Update Retries
 

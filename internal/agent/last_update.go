@@ -40,6 +40,16 @@ const (
 	UpdateRollbackFailed UpdateOutcome = "rollback_failed"
 )
 
+// UpdateTrigger is what started an update the helper verifies (sc-141247).
+type UpdateTrigger string
+
+const (
+	// UpdateTriggerAuto: the auto-updater started the helper.
+	UpdateTriggerAuto UpdateTrigger = "auto"
+	// UpdateTriggerManual: someone ran --update --verify-update by hand.
+	UpdateTriggerManual UpdateTrigger = "manual"
+)
+
 // LastUpdate is the record the helper and the service keep of the last
 // auto-update (sc-132989). The helper writes it before it starts the new
 // release (pending) and after it has stopped a failed one (rolled_back,
@@ -53,6 +63,9 @@ type LastUpdate struct {
 	Outcome UpdateOutcome `json:"outcome"`
 	// Reason is why a rollback happened (or failed); empty otherwise.
 	Reason string `json:"reason,omitempty"`
+	// Trigger is what started the update (sc-141247); empty in a record an
+	// older helper wrote, which only the auto-updater started.
+	Trigger UpdateTrigger `json:"trigger,omitempty"`
 }
 
 // LastUpdatePath is the record's path in the updates directory.

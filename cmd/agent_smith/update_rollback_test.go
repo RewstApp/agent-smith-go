@@ -130,9 +130,18 @@ func TestKeepPreviousExecutable_KeepsOneCopyAndTheBytes(t *testing.T) {
 	}
 
 	log := &lockedBuffer{}
-	guard, err := keepPreviousExecutable(bufferLogger(log), utils.NewFileSystem(), updates, exe)
+	guard, err := keepPreviousExecutable(
+		bufferLogger(log),
+		utils.NewFileSystem(),
+		updates,
+		exe,
+		agent.UpdateTriggerAuto,
+	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if guard.trigger != agent.UpdateTriggerAuto {
+		t.Errorf("trigger %q, want auto", guard.trigger)
 	}
 	// A text file carries no version stamp: the copy is kept as unknown and
 	// the update goes ahead.
@@ -171,7 +180,7 @@ func TestKeepPreviousExecutable_FailsWhenTheExecutableCannotBeRead(t *testing.T)
 	root := t.TempDir()
 	_, err := keepPreviousExecutable(
 		hclog.NewNullLogger(), utils.NewFileSystem(), filepath.Join(root, "updates"),
-		filepath.Join(root, "missing"),
+		filepath.Join(root, "missing"), agent.UpdateTriggerAuto,
 	)
 	if err == nil {
 		t.Fatal("a missing executable was kept")
@@ -470,6 +479,7 @@ type autoUpdateFixture struct {
 	svc     *mockService
 	log     *lockedBuffer
 	exe     string
+	config  string
 	updates string
 	clock   *fakeClock
 }
@@ -519,6 +529,7 @@ func newAutoUpdateFixture(t *testing.T) *autoUpdateFixture {
 		svc:     &mockService{isActive: true, statusFunc: states(service.StateRunning)},
 		log:     &lockedBuffer{},
 		exe:     exe,
+		config:  fsys.m(realConfig),
 		updates: updates,
 		clock:   newFakeClock(),
 	}
@@ -544,11 +555,54 @@ func (f *autoUpdateFixture) installed(t *testing.T) string {
 	return string(b)
 }
 
+func (f *autoUpdateFixture) configBytes(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(f.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// newManualUpdateFixture is the same installation with --update run by hand:
+// the helper is a release downloaded somewhere outside the updates directory,
+// as an operator or an RMM script runs it.
+func newManualUpdateFixture(t *testing.T) *autoUpdateFixture {
+	t.Helper()
+	f := newAutoUpdateFixture(t)
+	fsys := f.params.FS.(remapFS)
+	fsys.self = filepath.Join(t.TempDir(), "rewst_agent_config.linux.bin")
+	if err := os.WriteFile(fsys.self, []byte("new release"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.params.FS = fsys
+	return f
+}
+
+// confirmPending makes the fixture's service subscribe: each status query
+// confirms a pending record, as the new release does once it subscribes.
+func (f *autoUpdateFixture) confirmPending(t *testing.T) {
+	f.svc.statusFunc = func(context.Context) (service.Status, error) {
+		rec, err := agent.ReadLastUpdate(f.updates)
+		if err == nil && rec != nil && rec.Outcome == agent.UpdatePending {
+			rec.Outcome = agent.UpdateSucceeded
+			if err := agent.WriteLastUpdate(utils.NewFileSystem(), f.updates, *rec); err != nil {
+				t.Error(err)
+			}
+		}
+		return service.Status{State: service.StateRunning, Raw: "running"}, nil
+	}
+}
+
 // The auto-updater's helper keeps the installed binary, installs itself and,
 // when the new release never subscribes, reinstalls the one it kept.
 func TestRunUpdate_AutoUpdateRollsBackAReleaseThatNeverSubscribes(t *testing.T) {
 	f := newAutoUpdateFixture(t)
-	runUpdate(f.params)
+	f.params.LoggingLevel = string(utils.Debug)
+	before := f.configBytes(t)
+	if result := runUpdate(f.params); result != updateRolledBack {
+		t.Errorf("result %d, want updateRolledBack", result)
+	}
 
 	if got := f.installed(t); got != "previous release" {
 		t.Fatalf("installed %q, want the previous release reinstalled", got)
@@ -562,8 +616,13 @@ func TestRunUpdate_AutoUpdateRollsBackAReleaseThatNeverSubscribes(t *testing.T) 
 		t.Fatalf("no record: %v", err)
 	}
 	if rec.Outcome != agent.UpdateRolledBack || rec.To != version.Version ||
-		rec.Reason != "it did not subscribe within 5m0s" {
+		rec.Reason != "it did not subscribe within 5m0s" || rec.Trigger != agent.UpdateTriggerAuto {
 		t.Errorf("record %+v", rec)
+	}
+	// The run saved --logging-level debug into config.json; the rollback puts
+	// the file back byte for byte (sc-141247).
+	if got := f.configBytes(t); !bytes.Equal(got, before) {
+		t.Errorf("config.json after the rollback:\n%s\nwant it as before:\n%s", got, before)
 	}
 	if !f.svc.startCalled {
 		t.Error("the service was not started")
@@ -658,14 +717,10 @@ func (f failingKeepFS) WriteFile(name string, data []byte, perm os.FileMode) err
 // An update run by hand is not verified: nothing is kept and no record is
 // written, whatever the service does afterwards.
 func TestRunUpdate_ManualUpdateIsNotVerified(t *testing.T) {
-	f := newAutoUpdateFixture(t)
-	fsys := f.params.FS.(remapFS)
-	fsys.self = filepath.Join(t.TempDir(), "rewst_agent_config.linux.bin")
-	if err := os.WriteFile(fsys.self, []byte("new release"), 0o755); err != nil {
-		t.Fatal(err)
+	f := newManualUpdateFixture(t)
+	if result := runUpdate(f.params); result != updateInstalled {
+		t.Errorf("result %d, want updateInstalled", result)
 	}
-	f.params.FS = fsys
-	runUpdate(f.params)
 	if got := f.installed(t); got != "new release" {
 		t.Fatalf("installed %q, want the new release", got)
 	}
@@ -696,5 +751,302 @@ func TestUpdateGuard_RecordIsTheDocumentedJSON(t *testing.T) {
 	}
 	if _, ok := doc["reason"]; ok {
 		t.Errorf("a pending record carries a reason: %s", raw)
+	}
+}
+
+// --update --verify-update run by hand verifies like the auto-updater's
+// helper: when the new release never subscribes it reinstalls the previous
+// binary and config.json and reports the rollback (sc-141247).
+func TestRunUpdate_ManualVerifyUpdateRollsBackTheBinaryAndConfig(t *testing.T) {
+	f := newManualUpdateFixture(t)
+	f.params.VerifyUpdate = true
+	f.params.LoggingLevel = string(utils.Debug)
+	f.params.Tuning.UpdateVerifySeconds = 20
+	before := f.configBytes(t)
+
+	var result updateResult
+	out := captureStdout(t, func() { result = runUpdate(f.params) })
+
+	if result != updateRolledBack || result.exitCode() != exitUpdateRolledBack {
+		t.Fatalf("result %d (exit %d), want rolled back (exit %d)",
+			result, result.exitCode(), exitUpdateRolledBack)
+	}
+	if got := f.installed(t); got != "previous release" {
+		t.Errorf("installed %q, want the previous release", got)
+	}
+	if got := f.configBytes(t); !bytes.Equal(got, before) {
+		t.Errorf("config.json after the rollback:\n%s\nwant it as before:\n%s", got, before)
+	}
+	rec, err := agent.ReadLastUpdate(f.updates)
+	if err != nil || rec == nil {
+		t.Fatalf("no record: %v", err)
+	}
+	if rec.Outcome != agent.UpdateRolledBack || rec.Trigger != agent.UpdateTriggerManual ||
+		rec.To != version.Version || rec.Reason != "it did not subscribe within 20s" {
+		t.Errorf("record %+v", rec)
+	}
+	kept, err := os.ReadFile(filepath.Join(agent.PreviousBinaryDir(f.updates), unknownVersion))
+	if err != nil || string(kept) != "previous release" {
+		t.Errorf("kept copy %q, %v", kept, err)
+	}
+	// The opening lines say how long to allow the command: the window plus
+	// updateVerifyRunMargin.
+	for _, want := range []string{
+		"Verifying this update", "window=20s", "timeout_to_allow=5m20s",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the run's output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// A verified manual update that subscribes exits 0 and keeps what it saved.
+func TestRunUpdate_ManualVerifyUpdateKeepsAReleaseThatSubscribes(t *testing.T) {
+	f := newManualUpdateFixture(t)
+	f.params.VerifyUpdate = true
+	f.params.LoggingLevel = string(utils.Debug)
+	f.confirmPending(t)
+
+	var result updateResult
+	captureStdout(t, func() { result = runUpdate(f.params) })
+
+	if result != updateInstalled || result.exitCode() != 0 {
+		t.Fatalf("result %d (exit %d), want installed (exit 0)", result, result.exitCode())
+	}
+	if got := f.installed(t); got != "new release" {
+		t.Errorf("installed %q, want the new release", got)
+	}
+	var saved agent.Device
+	if err := json.Unmarshal(f.configBytes(t), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.LoggingLevel != utils.Debug {
+		t.Errorf("saved logging level %q, want the run's debug", saved.LoggingLevel)
+	}
+	rec, _ := agent.ReadLastUpdate(f.updates)
+	if rec == nil || rec.Outcome != agent.UpdateSucceeded ||
+		rec.Trigger != agent.UpdateTriggerManual {
+		t.Errorf("record %+v, want updated by a manual run", rec)
+	}
+}
+
+// A verified run whose binary cannot be written puts config.json back, so
+// "not applied" means the installation is exactly as it was.
+func TestRunUpdate_VerifiedRunPutsTheConfigBackWhenTheBinaryCannotBeWritten(t *testing.T) {
+	f := newManualUpdateFixture(t)
+	f.params.VerifyUpdate = true
+	f.params.LoggingLevel = string(utils.Debug)
+	f.params.FS = failingKeepFS{remapFS: f.params.FS.(remapFS), prefix: f.exe}
+	before := f.configBytes(t)
+
+	var result updateResult
+	captureStdout(t, func() { result = runUpdate(f.params) })
+
+	if result != updateNotApplied || result.exitCode() != exitUpdateNotApplied {
+		t.Fatalf("result %d (exit %d), want not applied (exit %d)",
+			result, result.exitCode(), exitUpdateNotApplied)
+	}
+	if got := f.installed(t); got != "previous release" {
+		t.Errorf("installed %q, want the previous release untouched", got)
+	}
+	if got := f.configBytes(t); !bytes.Equal(got, before) {
+		t.Errorf("config.json:\n%s\nwant it as before:\n%s", got, before)
+	}
+	if !f.svc.startCalled {
+		t.Error("the previous agent was not started again")
+	}
+	if rec, _ := agent.ReadLastUpdate(f.updates); rec != nil {
+		t.Errorf("an update that never started left a record: %+v", rec)
+	}
+}
+
+// A manual run asked to verify cannot go ahead unverified when the pending
+// record cannot be written: it puts the previous version back.
+func TestRunUpdate_ManualVerifyUpdateRollsBackWhenItCannotRecordThePendingUpdate(t *testing.T) {
+	f := newManualUpdateFixture(t)
+	f.params.VerifyUpdate = true
+	f.params.LoggingLevel = string(utils.Debug)
+	f.params.FS = failingKeepFS{
+		remapFS: f.params.FS.(remapFS),
+		prefix:  agent.LastUpdatePath(f.updates),
+	}
+	f.confirmPending(t)
+	before := f.configBytes(t)
+
+	var result updateResult
+	captureStdout(t, func() { result = runUpdate(f.params) })
+
+	if result != updateRolledBack {
+		t.Fatalf("result %d, want rolled back", result)
+	}
+	if got := f.installed(t); got != "previous release" {
+		t.Errorf("installed %q, want the previous release", got)
+	}
+	if got := f.configBytes(t); !bytes.Equal(got, before) {
+		t.Errorf("config.json:\n%s\nwant it as before:\n%s", got, before)
+	}
+	if !strings.Contains(f.log.String(), "the update could not be recorded for verification") {
+		t.Errorf("the rollback does not say why:\n%s", f.log.String())
+	}
+}
+
+// A verified run that cannot re-register the service for --service-username
+// reinstalls the previous version instead of starting the new one unverified.
+func TestRunUpdate_ManualVerifyUpdateRollsBackWhenReRegistrationFails(t *testing.T) {
+	f := newManualUpdateFixture(t)
+	f.params.VerifyUpdate = true
+	f.params.ServiceUsername = "svc-agent"
+	f.svc.deleteErr = errors.New("access denied")
+	before := f.configBytes(t)
+
+	var result updateResult
+	captureStdout(t, func() { result = runUpdate(f.params) })
+
+	if result != updateRolledBack {
+		t.Fatalf("result %d, want rolled back", result)
+	}
+	if got := f.installed(t); got != "previous release" {
+		t.Errorf("installed %q, want the previous release", got)
+	}
+	if got := f.configBytes(t); !bytes.Equal(got, before) {
+		t.Errorf("config.json:\n%s\nwant it as before:\n%s", got, before)
+	}
+	rec, _ := agent.ReadLastUpdate(f.updates)
+	if rec == nil || rec.Outcome != agent.UpdateRolledBack ||
+		!strings.HasPrefix(rec.Reason, "the service could not be re-registered: access denied") {
+		t.Errorf("record %+v", rec)
+	}
+}
+
+// The rollback writes config.json back before the binary, so a binary that
+// cannot be written back still leaves the configuration restored.
+func TestUpdateGuard_RollbackPutsTheConfigBackFirst(t *testing.T) {
+	setup := func(t *testing.T) (*guardFixture, string) {
+		f := newGuardFixture(t)
+		config := filepath.Join(filepath.Dir(f.exe), "config.json")
+		if err := os.WriteFile(config, []byte(`{"logging_level":"debug"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.guard.keepConfig(config, []byte(`{"logging_level":"info"}`))
+		return f, config
+	}
+	read := func(t *testing.T, path string) string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	t.Run("both are put back", func(t *testing.T) {
+		f, config := setup(t)
+		if result := f.guard.rollback(
+			&mockService{},
+			"it stopped 3 times",
+		); result != updateRolledBack {
+			t.Errorf("result %d, want rolled back", result)
+		}
+		if got := read(t, config); got != `{"logging_level":"info"}` {
+			t.Errorf("config.json %q, want the previous one", got)
+		}
+		if got := f.installed(t); got != "previous release" {
+			t.Errorf("installed %q, want the previous release", got)
+		}
+	})
+	t.Run("the binary cannot be written back", func(t *testing.T) {
+		f, config := setup(t)
+		f.guard.fs = failWriteFS{FileSystem: utils.NewFileSystem(), prefix: f.exe}
+		svc := &mockService{}
+		if result := f.guard.rollback(svc, "it stopped 3 times"); result != updateRollbackFailed {
+			t.Errorf("result %d, want rollback failed", result)
+		}
+		if got := read(t, config); got != `{"logging_level":"info"}` {
+			t.Errorf("config.json %q, want the previous one written first", got)
+		}
+		if rec := f.record(t); !strings.Contains(rec.Reason, "(the previous configuration was)") {
+			t.Errorf("record %+v", rec)
+		}
+		if !svc.startCalled {
+			t.Error("the updated agent was not started again")
+		}
+	})
+	t.Run("the configuration cannot be written back", func(t *testing.T) {
+		f, config := setup(t)
+		f.guard.fs = failWriteFS{FileSystem: utils.NewFileSystem(), prefix: config}
+		svc := &mockService{}
+		if result := f.guard.rollback(svc, "it stopped 3 times"); result != updateRollbackFailed {
+			t.Errorf("result %d, want rollback failed", result)
+		}
+		if got := f.installed(t); got != "new release" {
+			t.Errorf("installed %q, want the new release left with its configuration", got)
+		}
+		rec := f.record(t)
+		if rec.Outcome != agent.UpdateRollbackFailed ||
+			!strings.Contains(rec.Reason, "the previous configuration could not be written back") {
+			t.Errorf("record %+v", rec)
+		}
+		if !svc.startCalled {
+			t.Error("the updated agent was not started again")
+		}
+	})
+}
+
+// Every outcome of a verified run has its own exit status, and 2 - the Go
+// runtime's status for a panic - is none of them.
+func TestUpdateResult_ExitCodes(t *testing.T) {
+	want := map[updateResult]int{
+		updateInstalled:      0,
+		updateNotApplied:     1,
+		updateRolledBack:     3,
+		updateRollbackFailed: 4,
+		updateStartFailed:    4,
+	}
+	for result, code := range want {
+		if got := result.exitCode(); got != code {
+			t.Errorf("result %d exits %d, want %d", result, got, code)
+		}
+	}
+}
+
+// --verify-update belongs to update mode: it is parsed there, off by
+// default, and every other mode refuses it.
+func TestVerifyUpdateFlag(t *testing.T) {
+	const org = "43fb08b0-92cf-462a-924d-0b6be7a43a48"
+	ctx, err := newUpdateContext(
+		[]string{"--org-id", org, "--update", "--verify-update"}, nil, nil, nil, nil,
+	)
+	if err != nil || !ctx.VerifyUpdate {
+		t.Fatalf("--verify-update: %+v, %v", ctx, err)
+	}
+	ctx, err = newUpdateContext([]string{"--org-id", org, "--update"}, nil, nil, nil, nil)
+	if err != nil || ctx.VerifyUpdate {
+		t.Fatalf(
+			"without the flag: VerifyUpdate %t, %v; want off",
+			ctx != nil && ctx.VerifyUpdate,
+			err,
+		)
+	}
+
+	refused := map[string]error{}
+	_, refused["config"] = newConfigContext([]string{
+		"--org-id", org, "--config-url", "https://example.com/config", "--config-secret", "s",
+		"--verify-update",
+	}, nil, nil, nil, nil)
+	_, refused["uninstall"] = newUninstallContext(
+		[]string{"--org-id", org, "--uninstall", "--verify-update"}, nil, nil,
+	)
+	_, refused["service"] = newServiceContext([]string{
+		"--org-id", org, "--config-file", "config.json", "--log-file", "agent.log",
+		"--verify-update",
+	}, nil, nil, nil)
+	_, refused["diagnostic"] = newDiagnosticContext(
+		[]string{"--diagnostic", "--verify-update"},
+		&mockSystemInfoProvider{}, &mockDomainInfoProvider{}, &mockServiceManager{},
+		&mockFileSystem{},
+	)
+	for mode, err := range refused {
+		if err == nil || !strings.Contains(err.Error(), "verify-update") {
+			t.Errorf("%s mode: %v, want --verify-update refused", mode, err)
+		}
 	}
 }
