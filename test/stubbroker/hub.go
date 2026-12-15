@@ -155,6 +155,22 @@ type hub struct {
 	// the engine named (sc-132997).
 	retryAfter map[string]int
 	attemptsAt map[string][]time.Time
+	// published is every message a device published outside IoT Hub's
+	// $iothub/ topics, in arrival order: the results an agent installed with
+	// mqtt_results_topic publishes instead of posting them (sc-143991).
+	published []devicePublish
+}
+
+// devicePublish is one message a device published to the broker.
+type devicePublish struct {
+	ClientID string `json:"client_id"`
+	Topic    string `json:"topic"`
+	QoS      byte   `json:"qos"`
+	Retain   bool   `json:"retain"`
+	// Payload is the message as published when it is JSON (a result's
+	// envelope), and as a JSON string otherwise.
+	Payload    json.RawMessage `json:"payload"`
+	ReceivedAt time.Time       `json:"received_at"`
 }
 
 // rewstPostbackPath is the postback path the agent uses by default.
@@ -357,6 +373,54 @@ func mergePatch(doc, patch map[string]json.RawMessage) {
 		}
 		doc[k] = v
 	}
+}
+
+// recordPublish keeps a message a device published outside the $iothub/
+// topics (sc-143991). The body is copied: the connection reuses its buffer.
+func (h *hub) recordPublish(deviceID, topic string, qos byte, retain bool, body []byte) {
+	payload := json.RawMessage(append([]byte(nil), body...))
+	if !json.Valid(payload) {
+		payload, _ = json.Marshal(string(body))
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.published = append(h.published, devicePublish{
+		ClientID:   deviceID,
+		Topic:      topic,
+		QoS:        qos,
+		Retain:     retain,
+		Payload:    payload,
+		ReceivedAt: time.Now(),
+	})
+	log.Printf(
+		"%s: PUBLISH qos%d retain=%t to %s (%d bytes) recorded",
+		deviceID,
+		qos,
+		retain,
+		topic,
+		len(body),
+	)
+}
+
+// publishes returns what devices published, oldest first, on topic when it is
+// not empty.
+func (h *hub) publishes(topic string) []devicePublish {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := []devicePublish{}
+	for _, p := range h.published {
+		if topic == "" || p.Topic == topic {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// handlePublishes serves GET /_control/publishes[?topic=...]: what devices
+// published to the broker outside the $iothub/ topics (sc-143991).
+func (h *hub) handlePublishes(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(h.publishes(r.URL.Query().Get("topic")))
 }
 
 // twinSubscribed records c as the device's listener for desired-properties
@@ -717,6 +781,7 @@ func (h *hub) engineMux() http.Handler {
 	mux.HandleFunc("/_control/proxy", handleProxyStats)
 	mux.HandleFunc("/_control/direct-mqtt", handleDirectMQTT)
 	mux.HandleFunc("/_control/generic-password", h.handleGenericPassword)
+	mux.HandleFunc("/_control/publishes", h.handlePublishes)
 	return mux
 }
 

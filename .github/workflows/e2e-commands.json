@@ -47,6 +47,11 @@
     "windows": "\"Write-Output ok\"",
     "_note": "A command that finishes at once and does not post its own result (unlike the Windows `success` form), so the engine sees exactly the agent's postback - the sc-126322 spool, lost-PUBACK and journal-full scenarios count those."
   },
+  "results_held": {
+    "unix": "\"sleep 15; echo held\"",
+    "windows": "\"Start-Sleep -Seconds 15; Write-Output held\"",
+    "_note": "Still running when hermetic-results-topic takes the device off the broker (sc-143991), so its result finds no connection, is spooled, and is published by the flush once the device is back. Well inside the release build's 30-minute default timeout."
+  },
   "progress": {
     "unix": "\"yes x | head -c 2097152; echo; echo progress: past the ceiling; sleep 300\"",
     "windows": "\"$chunk = [string]::new([char]120, 1048576); 1..2 | ForEach-Object { $chunk }; Write-Output 'progress: past the ceiling'; Start-Sleep -Seconds 300\"",

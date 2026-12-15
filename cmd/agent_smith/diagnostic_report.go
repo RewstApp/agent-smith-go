@@ -38,12 +38,16 @@ const (
 	// checkHubBroker is the one probe of a generic MQTT broker (sc-139471):
 	// the connection mqtt_broker_url names, TLS verified against the system
 	// store plus mqtt_ca_pem, with the client certificate.
-	checkHubBroker          = "hub.broker"
-	checkEngineConfigured   = "engine.configured"
-	checkEngineProxyURL     = "engine.proxy_url"
-	checkEngineDirect       = "engine.direct"
-	checkEngineProxy        = "engine.proxy"
-	checkEngineReachable    = "engine.reachable"
+	checkHubBroker        = "hub.broker"
+	checkEngineConfigured = "engine.configured"
+	checkEngineProxyURL   = "engine.proxy_url"
+	checkEngineDirect     = "engine.direct"
+	checkEngineProxy      = "engine.proxy"
+	checkEngineReachable  = "engine.reachable"
+	// checkEngineResultsTopic replaces the engine probes when results are
+	// published to the broker's mqtt_results_topic (sc-143991); advisory,
+	// failing only to say a saved topic is invalid and ignored.
+	checkEngineResultsTopic = "engine.results_topic"
 	checkEngineSpool        = "engine.spool"
 	checkScriptsDirSecure   = "scripts_dir.secure"
 	checkScriptsDirWrite    = "scripts_dir.write"

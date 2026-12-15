@@ -559,6 +559,11 @@ func serve(conn net.Conn, modeFile string) {
 							return
 						}
 					}
+				case !strings.HasPrefix(topic, "$iothub/"):
+					// Anything else a device publishes - the results of an
+					// agent with mqtt_results_topic (sc-143991) - is kept for
+					// the control surface before it is acknowledged.
+					broker.recordPublish(client.clientID, topic, qos, flags&0x01 != 0, body)
 				}
 			}
 			if qos != 1 {

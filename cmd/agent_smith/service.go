@@ -328,6 +328,7 @@ func (svc *serviceContext) Execute(
 	device.ReleaseChannel = validReleaseChannel(device.ReleaseChannel, logger)
 	device.UpdateWindow = validUpdateWindow(device.UpdateWindow, logger)
 	device.PostbackURL = validPostbackURL(device.PostbackURL, logger)
+	device.MqttResultsTopic = validResultsTopic(device, logger)
 	device.ProxyURL = strings.TrimSpace(device.ProxyURL)
 	proxy, err := device.Proxy()
 	if err != nil {
@@ -976,6 +977,12 @@ func (svc *serviceContext) runCycle(
 		return false, false, 0
 	}
 	subscribed = true
+	// Results published to mqtt_results_topic (sc-143991) go through this
+	// cycle's client from now until its teardown begins: registered after the
+	// MQTT teardown above, this defer runs before Unsubscribe and Disconnect.
+	results := &resultsClient{client: client}
+	svc.resultsConn.Store(results)
+	defer svc.resultsConn.CompareAndSwap(results, nil)
 
 	logger.Info("Subscribed to messages", "topic", topic, "qos", qos)
 	_ = notifier.Notify("AgentStatus:Online") // Best effort notification
@@ -1847,6 +1854,12 @@ func (svc *serviceContext) attemptPostback(
 	logger hclog.Logger,
 	attempt int,
 ) (deliveryOutcome, error) {
+	// Results go to the generic broker's mqtt_results_topic instead, when one
+	// is set (sc-143991): the same outcomes, so the retry and spool are shared.
+	if topic := device.ResultsTopic(); topic != "" {
+		return svc.attemptPublishResult(ctx, message, topic, resultBytes, logger, attempt)
+	}
+
 	postbackReq, err := message.CreatePostbackRequest(
 		ctx,
 		device,

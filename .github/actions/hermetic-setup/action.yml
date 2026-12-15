@@ -56,6 +56,14 @@ inputs:
       and azure_iot_hub_host, which a generic broker does not need.
     required: false
     default: "false"
+  results_topic:
+    description: >-
+      With generic "true", the mqtt_results_topic the configuration carries
+      (sc-143991) - results are then published to the broker instead of
+      posted - and the configuration drops rewst_engine_host, so a result can
+      reach nowhere else. Empty (the default) keeps the HTTPS postback.
+    required: false
+    default: ""
   config_json:
     description: >-
       "true" installs with --config-json from a file holding the
@@ -145,6 +153,7 @@ runs:
         RUNNER_TEMP_DIR: ${{ runner.temp }}
         CA_FILE: ${{ steps.broker.outputs.ca_file }}
         HOST: ${{ steps.broker.outputs.host }}
+        RESULTS_TOPIC: ${{ inputs.results_topic }}
       run: |
         $password = 'hermetic-generic-s3cret'
         $config = [ordered]@{
@@ -156,6 +165,12 @@ runs:
           mqtt_command_topic = 'hermetic/{device_id}/commands'
           shared_access_key  = $null
           azure_iot_hub_host = $null
+        }
+        # Results on the broker (sc-143991): with no engine host left in the
+        # configuration, an HTTPS postback has nowhere to go.
+        if ($env:RESULTS_TOPIC) {
+          $config['mqtt_results_topic'] = $env:RESULTS_TOPIC
+          $config['rewst_engine_host'] = $null
         }
         $path = Join-Path $env:RUNNER_TEMP_DIR 'generic-broker-config.json'
         $config | ConvertTo-Json | Set-Content -Path $path -NoNewline
