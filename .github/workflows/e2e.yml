@@ -2048,6 +2048,14 @@ jobs:
   # with its postback asserted, is refused (and says so) when the broker's password changes
   # under it, and logs in again once it is restored - without the password
   # ever reaching its log.
+  #
+  # Its configuration names no state topics, so the install gives it the
+  # defaults (sc-143992), read here as a new subscriber would, from what the
+  # broker retained: the agent's version and health on agents/{device_id}/
+  # reported, a running command's progress and its clearing; and on .../status
+  # online, then offline from the last will when the password change severs the
+  # connection, online again after the new login, and stopped after a clean
+  # service stop.
   hermetic-generic-broker:
     permissions:
       contents: read
@@ -2074,6 +2082,7 @@ jobs:
           log_file: ${{ matrix.log_file }}
           generic: "true"
           config_json: "true"
+          extra_args: --health-report-interval-seconds 5 --command-heartbeat-seconds 5
 
       - name: Assert the agent subscribed to the configured topic and named what it skips
         timeout-minutes: 5
@@ -2083,6 +2092,44 @@ jobs:
           patterns: |
             topic=hermetic/${{ steps.setup.outputs.device_id }}/commands
             Connected to a generic MQTT broker; IoT Hub features are skipped
+            topic=agents/${{ steps.setup.outputs.device_id }}/reported
+            topic=agents/${{ steps.setup.outputs.device_id }}/status
+
+      - name: Assert the retained state carries the agent version
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: agent_version
+          MATCH: '^v\d+\.\d+\.\d+'
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the retained state carries the agent's health
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: health.process.rss_bytes
+          MIN: "4194304"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the retained presence says online
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/status
+          PROPERTY: online
+          EXPECTED: "True"
+          TIMEOUT_SECONDS: "60"
 
       - name: Send a command over the generic broker
         timeout-minutes: 20
@@ -2091,6 +2138,42 @@ jobs:
           trigger_url: ${{ steps.setup.outputs.trigger_url }}
           device_id: ${{ steps.setup.outputs.device_id }}
           scenario: success
+
+      - name: Enqueue a command that keeps running
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          SCENARIO: hold
+          COUNT: "1"
+          POST_ID_PREFIX: state
+
+      - name: Assert the retained state lists the running command
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: commands.in_flight[0].post_id
+          EXPECTED: "state-1"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the retained state drops the command once it finished
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: commands.in_flight.Count
+          EXPECTED: "0"
+          TIMEOUT_SECONDS: "120"
 
       - name: Baseline "Subscribed to messages" before the password change
         id: bl_subscribed
@@ -2117,6 +2200,18 @@ jobs:
           baseline_count: "0"
           max_attempts: "60"
           interval_seconds: "2"
+
+      - name: Assert the last will replaced the presence when the connection was severed
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/status
+          PROPERTY: online
+          EXPECTED: "False"
+          TIMEOUT_SECONDS: "60"
 
       - name: Assert the broker counted the refused login
         timeout-minutes: 5
@@ -2155,6 +2250,37 @@ jobs:
           trigger_url: ${{ steps.setup.outputs.trigger_url }}
           device_id: ${{ steps.setup.outputs.device_id }}
           scenario: success
+
+      - name: Assert the retained presence says online again
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/status
+          PROPERTY: online
+          EXPECTED: "True"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Stop the agent cleanly
+        timeout-minutes: 5
+        uses: ./.github/actions/stop-service
+        with:
+          service: ${{ matrix.service }}
+          unload: "true"
+
+      - name: Assert the retained presence says the agent was stopped
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/status
+          PROPERTY: reason
+          EXPECTED: stopped
+          TIMEOUT_SECONDS: "60"
 
       - name: Assert the broker password never reached the agent log
         timeout-minutes: 5

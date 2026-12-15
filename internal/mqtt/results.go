@@ -38,9 +38,7 @@ func ResultEnvelope(postID string, result []byte) []byte {
 }
 
 // PublishResult publishes payload to topic at ResultQoS, not retained, and
-// waits for the broker's PUBACK: up to timeout (utils.MqttPublishTimeout when
-// not positive), or until interrupt fires. Nil means the broker acknowledged
-// it; any error means it may not have arrived and the caller tries again.
+// waits for the broker's PUBACK as publishAcknowledged does.
 func PublishResult(
 	client Client,
 	topic string,
@@ -48,10 +46,26 @@ func PublishResult(
 	timeout time.Duration,
 	interrupt <-chan struct{},
 ) error {
+	return publishAcknowledged(client, topic, ResultQoS, false, payload, timeout, interrupt)
+}
+
+// publishAcknowledged publishes payload to topic and waits for the broker's
+// PUBACK: up to timeout (utils.MqttPublishTimeout when not positive), or until
+// interrupt fires. Nil means the broker acknowledged it; any error means it
+// may not have arrived and the caller tries again.
+func publishAcknowledged(
+	client Client,
+	topic string,
+	qos byte,
+	retained bool,
+	payload []byte,
+	timeout time.Duration,
+	interrupt <-chan struct{},
+) error {
 	if timeout <= 0 {
 		timeout = utils.MqttPublishTimeout
 	}
-	token := client.Publish(topic, ResultQoS, false, payload)
+	token := client.Publish(topic, qos, retained, payload)
 	switch WaitToken(token, timeout, interrupt) {
 	case TokenTimedOut:
 		return fmt.Errorf("no PUBACK from the broker within %s", timeout)

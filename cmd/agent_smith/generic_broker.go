@@ -8,26 +8,38 @@ import (
 	"github.com/hashicorp/go-hclog"
 )
 
-// genericBrokerSkips names what only IoT Hub provides and a generic MQTT
-// broker's connection therefore goes without (sc-139471). Mapping the twin's
-// features onto plain topics is a follow-up.
-var genericBrokerSkips = []string{
-	"SAS token renewal",
-	"device twin reported properties (agent_version, release_channel)",
-	"runtime settings from the twin's desired properties and their settings_ack",
-	"fleet-health and command-progress publishes (health.json is still written)",
+// genericBrokerSkips names what only IoT Hub provides and device's
+// connection to a generic MQTT broker therefore goes without (sc-139471): the
+// token renewal and the runtime settings always, and the agent's state and
+// presence when their topics are off (sc-143992).
+func genericBrokerSkips(device agent.Device) []string {
+	skips := []string{
+		"SAS token renewal",
+		"runtime settings from the twin's desired properties and their settings_ack",
+	}
+	if device.ReportedTopic() == "" {
+		skips = append(
+			skips,
+			"the agent's reported state: version, channel, fleet health and command progress "+
+				"(mqtt_reported_topic is not set; health.json is still written)",
+		)
+	}
+	if device.StatusTopic() == "" {
+		skips = append(skips, "the agent's presence (mqtt_status_topic is not set)")
+	}
+	return skips
 }
 
 // noteGenericBroker logs, once per process, the IoT Hub features a connection
 // to a generic MQTT broker skips, so their absence reads as configuration
 // rather than as a fault.
-func (svc *serviceContext) noteGenericBroker(logger hclog.Logger) {
+func (svc *serviceContext) noteGenericBroker(device agent.Device, logger hclog.Logger) {
 	if !svc.genericNoted.CompareAndSwap(false, true) {
 		return
 	}
 	logger.Info(
 		"Connected to a generic MQTT broker; IoT Hub features are skipped",
-		"skipped", genericBrokerSkips,
+		"skipped", genericBrokerSkips(device),
 	)
 }
 

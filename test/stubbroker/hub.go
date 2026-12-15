@@ -94,6 +94,10 @@ type clientConn struct {
 	// response topic; only then are GETs and reported PATCHes answered. It is
 	// read and written on the connection's own goroutine only.
 	twinResponses bool
+	// will is the last will the CONNECT left, published when the connection
+	// ends; nil once the client sent a DISCONNECT, which discards it. Like
+	// twinResponses it belongs to the connection's own goroutine.
+	will *lastWill
 }
 
 func (c *clientConn) write(packetType, flags byte, payload []byte) error {
@@ -159,6 +163,9 @@ type hub struct {
 	// $iothub/ topics, in arrival order: the results an agent installed with
 	// mqtt_results_topic publishes instead of posting them (sc-143991).
 	published []devicePublish
+	// retained is the last retained message per topic, a last will's
+	// included (sc-143992); an empty payload clears the topic.
+	retained map[string]devicePublish
 }
 
 // devicePublish is one message a device published to the broker.
@@ -171,6 +178,9 @@ type devicePublish struct {
 	// envelope), and as a JSON string otherwise.
 	Payload    json.RawMessage `json:"payload"`
 	ReceivedAt time.Time       `json:"received_at"`
+	// Will marks a last will the broker published for a client whose
+	// connection ended without a DISCONNECT (sc-143992).
+	Will bool `json:"will"`
 }
 
 // rewstPostbackPath is the postback path the agent uses by default.
@@ -188,6 +198,7 @@ func newHub(postbackBase string, engineTimeout time.Duration) *hub {
 		attempts:          map[string]int{},
 		retryAfter:        map[string]int{},
 		attemptsAt:        map[string][]time.Time{},
+		retained:          map[string]devicePublish{},
 	}
 }
 
@@ -376,30 +387,62 @@ func mergePatch(doc, patch map[string]json.RawMessage) {
 }
 
 // recordPublish keeps a message a device published outside the $iothub/
-// topics (sc-143991). The body is copied: the connection reuses its buffer.
+// topics (sc-143991), and as the topic's retained message when its retain
+// flag is set (sc-143992). The body is copied: the connection reuses its
+// buffer.
 func (h *hub) recordPublish(deviceID, topic string, qos byte, retain bool, body []byte) {
+	h.keepPublish(devicePublish{
+		ClientID: deviceID, Topic: topic, QoS: qos, Retain: retain,
+	}, body)
+}
+
+// publishWill publishes the last will of a client whose connection ended
+// without a DISCONNECT (sc-143992).
+func (h *hub) publishWill(deviceID string, will *lastWill) {
+	log.Printf("%s: connection lost; publishing its last will", deviceID)
+	h.keepPublish(devicePublish{
+		ClientID: deviceID, Topic: will.topic, QoS: will.qos, Retain: will.retain, Will: true,
+	}, will.payload)
+}
+
+func (h *hub) keepPublish(p devicePublish, body []byte) {
 	payload := json.RawMessage(append([]byte(nil), body...))
 	if !json.Valid(payload) {
 		payload, _ = json.Marshal(string(body))
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.published = append(h.published, devicePublish{
-		ClientID:   deviceID,
-		Topic:      topic,
-		QoS:        qos,
-		Retain:     retain,
-		Payload:    payload,
-		ReceivedAt: time.Now(),
-	})
+	p.Payload, p.ReceivedAt = payload, time.Now()
+	h.published = append(h.published, p)
+	switch {
+	case p.Retain && len(body) == 0:
+		delete(h.retained, p.Topic)
+	case p.Retain:
+		h.retained[p.Topic] = p
+	}
 	log.Printf(
 		"%s: PUBLISH qos%d retain=%t to %s (%d bytes) recorded",
-		deviceID,
-		qos,
-		retain,
-		topic,
+		p.ClientID,
+		p.QoS,
+		p.Retain,
+		p.Topic,
 		len(body),
 	)
+}
+
+// handleRetained serves GET /_control/retained?topic=...: the topic's
+// retained message, as a new subscriber would receive it (sc-143992), or 404
+// when the topic holds none.
+func (h *hub) handleRetained(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	p, ok := h.retained[r.URL.Query().Get("topic")]
+	h.mu.Unlock()
+	if !ok {
+		http.Error(w, "no retained message on the topic", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(p)
 }
 
 // publishes returns what devices published, oldest first, on topic when it is
@@ -782,6 +825,7 @@ func (h *hub) engineMux() http.Handler {
 	mux.HandleFunc("/_control/direct-mqtt", handleDirectMQTT)
 	mux.HandleFunc("/_control/generic-password", h.handleGenericPassword)
 	mux.HandleFunc("/_control/publishes", h.handlePublishes)
+	mux.HandleFunc("/_control/retained", h.handleRetained)
 	return mux
 }
 
@@ -1042,17 +1086,33 @@ func newID() string {
 
 // ── MQTT CONNECT parsing ─────────────────────────────────────────────────────
 
-// connectCredentials extracts the user name and password a CONNECT payload
-// carries, per its connect flags (MQTT 3.1.1 section 3.1): the client id,
-// the will topic and message when the will flag is set, then the user name
-// and the password when their flags are.
-func connectCredentials(payload []byte) (user, password string, err error) {
+// lastWill is the message a CONNECT asks the broker to publish for the client
+// when its connection ends without a DISCONNECT (sc-143992).
+type lastWill struct {
+	topic   string
+	payload []byte
+	qos     byte
+	retain  bool
+}
+
+// connectOptions are the parts of a CONNECT's payload after the client id.
+type connectOptions struct {
+	user, password string
+	will           *lastWill
+}
+
+// parseConnectOptions extracts what a CONNECT payload carries per its connect
+// flags (MQTT 3.1.1 section 3.1): the client id, the will topic and message
+// when the will flag is set, then the user name and the password when their
+// flags are.
+func parseConnectOptions(payload []byte) (connectOptions, error) {
+	var opts connectOptions
 	if len(payload) < 2 {
-		return "", "", fmt.Errorf("short CONNECT")
+		return opts, fmt.Errorf("short CONNECT")
 	}
 	n := int(payload[0])<<8 | int(payload[1])
 	if len(payload) < 2+n+4 {
-		return "", "", fmt.Errorf("short CONNECT variable header")
+		return opts, fmt.Errorf("short CONNECT variable header")
 	}
 	flags := payload[2+n+1]
 	pos := 2 + n + 1 + 1 + 2
@@ -1070,27 +1130,36 @@ func connectCredentials(payload []byte) (user, password string, err error) {
 		return v, nil
 	}
 	if _, err := field(); err != nil { // client id
-		return "", "", err
+		return opts, err
 	}
 	if flags&0x04 != 0 { // will topic and message
-		if _, err := field(); err != nil {
-			return "", "", err
+		topic, err := field()
+		if err != nil {
+			return opts, err
 		}
-		if _, err := field(); err != nil {
-			return "", "", err
+		message, err := field()
+		if err != nil {
+			return opts, err
+		}
+		opts.will = &lastWill{
+			topic:   topic,
+			payload: []byte(message),
+			qos:     flags >> 3 & 0x03,
+			retain:  flags&0x20 != 0,
 		}
 	}
+	var err error
 	if flags&0x80 != 0 {
-		if user, err = field(); err != nil {
-			return "", "", err
+		if opts.user, err = field(); err != nil {
+			return opts, err
 		}
 	}
 	if flags&0x40 != 0 {
-		if password, err = field(); err != nil {
-			return "", "", err
+		if opts.password, err = field(); err != nil {
+			return opts, err
 		}
 	}
-	return user, password, nil
+	return opts, nil
 }
 
 // connectClientID extracts the client identifier from a CONNECT payload:

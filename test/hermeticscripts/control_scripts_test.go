@@ -427,11 +427,64 @@ func TestAssertTwin_ReadsADottedPathAndFailsOnAMismatch(t *testing.T) {
 	if code == 0 {
 		t.Errorf("a value below MIN passed:\n%s", out)
 	}
+	// A regular expression (sc-143992).
+	for match, ok := range map[string]bool{`^v\d+\.\d+\.\d+`: true, `^v2\.`: false} {
+		code, out = run(t, "hermetic-assert-twin.ps1",
+			"ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-7",
+			"PROPERTY=agent_version", "MATCH="+match, "TIMEOUT_SECONDS=1")
+		if (code == 0) != ok {
+			t.Errorf("MATCH %s: exit %d, want success %t\n%s", match, code, ok, out)
+		}
+	}
 	code, _ = run(t, "hermetic-assert-twin.ps1",
 		"ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-7",
 		"PROPERTY=commands.in_flight[3].post_id", "EXPECTED=x", "TIMEOUT_SECONDS=3")
 	if code == 0 {
 		t.Error("an out-of-range index passed")
+	}
+}
+
+// With TOPIC the same paths read the message retained on a generic broker's
+// topic (sc-143992), which must have been retained at QoS 1.
+func TestAssertTwin_ReadsTheMessageRetainedOnATopic(t *testing.T) {
+	s := newEdgeStub(t)
+	s.srv.Config.Handler.(*http.ServeMux).HandleFunc(
+		"/_control/retained",
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Query().Get("topic") {
+			case "agents/dev-7/status":
+				_, _ = w.Write([]byte(`{"topic":"agents/dev-7/status","qos":1,"retain":true,` +
+					`"will":true,"payload":{"online":false}}`))
+			case "agents/dev-7/loose":
+				_, _ = w.Write([]byte(`{"topic":"agents/dev-7/loose","qos":0,"retain":true,` +
+					`"payload":{"online":false}}`))
+			default:
+				http.Error(w, "no retained message on the topic", http.StatusNotFound)
+			}
+		},
+	)
+	for _, tc := range []struct {
+		name, topic, expected, output string
+		ok                            bool
+	}{
+		{"the value", "agents/dev-7/status", "False", "property online = False", true},
+		{"a mismatch", "agents/dev-7/status", "True", "is 'False', expected 'True'", false},
+		{"not at QoS 1", "agents/dev-7/loose", "False", "expected QoS 1, retained", false},
+		{"nothing retained", "agents/dev-7/none", "False", "last control-surface error", false},
+	} {
+		code, out := run(t, "hermetic-assert-twin.ps1", "ENGINE_URL="+s.srv.URL,
+			"TOPIC="+tc.topic, "PROPERTY=online", "EXPECTED="+tc.expected, "TIMEOUT_SECONDS=1")
+		if (code == 0) != tc.ok || !strings.Contains(out, tc.output) {
+			t.Errorf(
+				"%s: exit %d, want success %t and %q\n%s",
+				tc.name,
+				code,
+				tc.ok,
+				tc.output,
+				out,
+			)
+		}
 	}
 }
 

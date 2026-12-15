@@ -1,6 +1,8 @@
 package mqtt
 
 import (
+	"encoding/json"
+
 	"github.com/RewstApp/agent-smith-go/internal/agent"
 	"github.com/RewstApp/agent-smith-go/internal/utils"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
@@ -10,8 +12,9 @@ import (
 // (sc-139471): the one broker mqtt_broker_url names, dialled by the same
 // openConnection as IoT Hub (so a wss:// broker goes through the outbound
 // proxy the way IoT Hub's WebSocket does), the device id as the client id,
-// the username and password and/or the client certificate, and the system
-// trust store plus mqtt_ca_pem.
+// the username and password and/or the client certificate, the system trust
+// store plus mqtt_ca_pem, and, with mqtt_status_topic, the last will that
+// says the agent is offline when its connection is lost (sc-143992).
 func newGenericClientOptions(
 	device agent.Device,
 	proxy utils.ProxyFunc,
@@ -42,6 +45,13 @@ func newGenericClientOptions(
 		opts.SetPassword(device.MqttPassword)
 	}
 	opts.SetTLSConfig(tlsConfig)
+	if topic := device.StatusTopic(); topic != "" {
+		will, err := json.Marshal(Presence{Online: false})
+		if err != nil {
+			return nil, err
+		}
+		opts.SetBinaryWill(topic, will, StateQoS, true)
+	}
 
 	return opts, nil
 }

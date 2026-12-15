@@ -329,6 +329,7 @@ func (svc *serviceContext) Execute(
 	device.UpdateWindow = validUpdateWindow(device.UpdateWindow, logger)
 	device.PostbackURL = validPostbackURL(device.PostbackURL, logger)
 	device.MqttResultsTopic = validResultsTopic(device, logger)
+	device = validStateTopics(device, logger)
 	device.ProxyURL = strings.TrimSpace(device.ProxyURL)
 	proxy, err := device.Proxy()
 	if err != nil {
@@ -833,8 +834,9 @@ func (svc *serviceContext) runCycle(
 	// mqtt_command_topic (sc-139471).
 	topic := device.CommandTopic()
 	// Only IoT Hub has a device twin and a SAS token; a generic broker's cycle
-	// skips the reported properties, the runtime settings and the token
-	// renewal, and its health reporter writes health.json without publishing.
+	// skips the runtime settings and the token renewal, and its health
+	// reporter publishes to mqtt_reported_topic instead of the twin
+	// (sc-143992), which carries the version and channel too.
 	hasTwin := !device.GenericBroker()
 	qos := byte(1)
 	if device.MqttQos != nil {
@@ -927,7 +929,23 @@ func (svc *serviceContext) runCycle(
 			)
 		}
 	} else {
-		svc.noteGenericBroker(logger)
+		svc.noteGenericBroker(device, logger)
+	}
+
+	// A service stop replaces the retained presence before the MQTT teardown
+	// above disconnects, and after everything registered below: the reporter
+	// and the online presence are joined by then, so nothing follows it. Any
+	// other end of the cycle leaves the presence alone - a lost connection is
+	// the last will's, and a reconfigure is followed by the next cycle at
+	// once.
+	if topic := device.StatusTopic(); topic != "" {
+		defer func() {
+			select {
+			case <-stopped:
+				announceStopped(client, topic, logger)
+			default:
+			}
+		}()
 	}
 
 	// Raised first during teardown (registered after the MQTT teardown defer so
@@ -986,7 +1004,8 @@ func (svc *serviceContext) runCycle(
 
 	logger.Info("Subscribed to messages", "topic", topic, "qos", qos)
 	_ = notifier.Notify("AgentStatus:Online") // Best effort notification
-	svc.connectedAt.Store(time.Now().UnixNano())
+	subscribedAt := time.Now()
+	svc.connectedAt.Store(subscribedAt.UnixNano())
 	// The update helper waiting on this release reads the confirmation
 	// (sc-132989); it is written before the first health report so that
 	// report already says how the update ended.
@@ -1006,18 +1025,28 @@ func (svc *serviceContext) runCycle(
 	// flight when the service stops cannot write the health file or log after
 	// the service has closed its log (the test suite's temp-dir cleanup caught
 	// exactly that on Windows and macOS).
-	// Without a twin the reporter is handed no client: it publishes nothing
-	// and still keeps health.json current for --diagnostic and the bundle.
+	// On a generic broker it publishes to mqtt_reported_topic, and with that
+	// off still keeps health.json current for --diagnostic and the bundle.
 	healthDone := make(chan struct{})
-	twinClient := client
-	if !hasTwin {
-		twinClient = nil
-	}
 	utils.SafeGo(logger, func() {
 		defer close(healthDone)
-		svc.reportHealth(cycleCtx, twinClient, notifier, logger, reportConnected)
-		svc.healthLoop(cycleCtx, twinClient, device, notifier, logger)
+		svc.reportHealth(cycleCtx, client, notifier, logger, reportConnected)
+		svc.healthLoop(cycleCtx, client, device, notifier, logger)
 	}, "scope", "fleet_health")
+	// The online presence on a generic broker's mqtt_status_topic
+	// (sc-143992), off the connection path and joined for the same reasons.
+	presenceDone := make(chan struct{})
+	if topic := device.StatusTopic(); topic != "" {
+		utils.SafeGo(logger, func() {
+			defer close(presenceDone)
+			announceOnline(
+				cycleCtx, client, topic, subscribedAt,
+				device.ResolvedHealthReportInterval(), logger,
+			)
+		}, "scope", "presence")
+	} else {
+		close(presenceDone)
+	}
 	// Runtime settings from the device twin (sc-129688): subscribe to the
 	// desired properties, read the whole twin, and apply changes for the life
 	// of the cycle. Cycle-scoped and joined like the health reporter.
@@ -1033,6 +1062,7 @@ func (svc *serviceContext) runCycle(
 	defer func() {
 		cycleCancel()
 		<-healthDone
+		<-presenceDone
 		<-settingsDone
 	}()
 

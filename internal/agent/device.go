@@ -61,6 +61,16 @@ type Device struct {
 	// {device_id} is substituted. Empty keeps the HTTPS postback. See
 	// ResultsTopic and ValidateResultsTopic.
 	MqttResultsTopic string `json:"mqtt_results_topic,omitempty"`
+	// MqttReportedTopic and MqttStatusTopic, with a generic broker, are the
+	// topics the agent keeps its state and its presence on, retained
+	// (sc-143992): what the device twin's reported properties carry on IoT
+	// Hub, and whether the agent is online. {device_id} is substituted. The
+	// install writes the defaults here (WithStateTopicDefaults); empty turns
+	// the topic off, so an agent installed before the fields existed
+	// publishes nothing new after an update. See ReportedTopic and
+	// StatusTopic.
+	MqttReportedTopic string `json:"mqtt_reported_topic,omitempty"`
+	MqttStatusTopic   string `json:"mqtt_status_topic,omitempty"`
 	// MqttAllowInsecure permits a tcp:// or ws:// MqttBrokerURL.
 	MqttAllowInsecure bool `json:"mqtt_allow_insecure,omitempty"`
 

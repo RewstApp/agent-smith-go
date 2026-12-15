@@ -377,6 +377,11 @@ func serve(conn net.Conn, modeFile string) {
 	client := &clientConn{conn: conn}
 	defer func() {
 		if client.clientID != "" && broker != nil {
+			// Before the connection is forgotten, so a snapshot that no
+			// longer counts it implies its will was published.
+			if client.will != nil {
+				broker.publishWill(client.clientID, client.will)
+			}
 			broker.disconnected(client.clientID, client)
 		}
 	}()
@@ -398,9 +403,10 @@ func serve(conn net.Conn, modeFile string) {
 			} else {
 				log.Printf("[%s] CONNECT without a parseable client id: %v", remote, err)
 			}
+			options, err := parseConnectOptions(payload)
 			if broker != nil && broker.generic() {
-				user, password, err := connectCredentials(payload)
-				if err != nil || !broker.authorized(client.clientID, user, password) {
+				user := options.user
+				if err != nil || !broker.authorized(client.clientID, user, options.password) {
 					// Return code 4: bad user name or password. The password
 					// itself is never logged.
 					log.Printf(
@@ -422,6 +428,8 @@ func serve(conn net.Conn, modeFile string) {
 				)
 				return
 			}
+			// The will is kept only for an accepted connection (sc-143992).
+			client.will = options.will
 			log.Printf("[%s] CONNECT (client %q) -> CONNACK", remote, client.clientID)
 			// Variable header: session-present flag 0, return code 0 (accepted).
 			if err := client.write(pktConnack, 0, []byte{0x00, 0x00}); err != nil {
@@ -588,6 +596,7 @@ func serve(conn net.Conn, modeFile string) {
 			}
 		case pktDisconnect:
 			log.Printf("[%s] DISCONNECT", remote)
+			client.will = nil
 			return
 
 		default:

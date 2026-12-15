@@ -908,3 +908,90 @@ func TestFixture_DevicePublishesAreRecorded(t *testing.T) {
 		t.Errorf("a non-JSON publish: %+v", all[1])
 	}
 }
+
+// A retained message stays on its topic for the control surface to read and
+// is replaced by the next one; a client's last will is published, retained,
+// when its connection drops and not when it disconnects (sc-143992).
+func TestFixture_RetainedMessagesAndTheLastWill(t *testing.T) {
+	brokerAddr, engineURL, _, clientTLS, h := startFixture(t)
+	h.genericUser, h.genericPassword, h.genericTopic = "agent", "pass", "agents/{device_id}/commands"
+	const device, status = "state-device", "agents/state-device/status"
+
+	connect := func() mqtt.Client {
+		t.Helper()
+		c := mqtt.NewClient(mqtt.NewClientOptions().
+			AddBroker("tls://"+brokerAddr).
+			SetClientID(device).
+			SetUsername("agent").
+			SetPassword("pass").
+			SetTLSConfig(clientTLS).
+			SetAutoReconnect(false).
+			SetConnectTimeout(5*time.Second).
+			SetWill(status, `{"online":false}`, 1, true))
+		if tok := c.Connect(); !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+			t.Fatalf("connect: %v", tok.Error())
+		}
+		return c
+	}
+	publish := func(c mqtt.Client, topic string, retained bool, payload string) {
+		t.Helper()
+		tok := c.Publish(topic, 1, retained, payload)
+		if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+			t.Fatalf("publish to %s: %v", topic, tok.Error())
+		}
+	}
+	read := func(topic string) (int, devicePublish) {
+		t.Helper()
+		resp, err := http.Get(engineURL + "/_control/retained?topic=" + topic)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var got devicePublish
+		if resp.StatusCode == http.StatusOK {
+			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return resp.StatusCode, got
+	}
+
+	c := connect()
+	if code, _ := read(status); code != http.StatusNotFound {
+		t.Errorf("nothing was retained yet, got %d", code)
+	}
+	publish(c, "agents/state-device/results", false, `{"post_id":"r"}`)
+	if code, _ := read("agents/state-device/results"); code != http.StatusNotFound {
+		t.Errorf("a message without the retain flag was retained (%d)", code)
+	}
+	publish(c, status, true, `{"online":true,"since":"a"}`)
+	publish(c, status, true, `{"online":true,"since":"b"}`)
+	if code, got := read(status); code != http.StatusOK || got.Will ||
+		string(got.Payload) != `{"online":true,"since":"b"}` {
+		t.Errorf("retained %d %+v, want the last message", code, got)
+	}
+
+	// A DISCONNECT discards the will: the retained message stays.
+	c.Disconnect(250)
+	deadline := time.Now().Add(5 * time.Second)
+	for h.snapshot(device).Connected != 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond) // sleep-ok: poll interval
+	}
+	if _, got := read(status); string(got.Payload) != `{"online":true,"since":"b"}` {
+		t.Errorf("a clean disconnect replaced the retained message: %+v", got)
+	}
+
+	// A dropped connection publishes it.
+	_ = connect()
+	h.setOffline(device, time.Minute)
+	for deadline = time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if _, got := read(status); got.Will {
+			break
+		}
+		time.Sleep(20 * time.Millisecond) // sleep-ok: poll interval
+	}
+	if _, got := read(status); !got.Will || !got.Retain || got.QoS != 1 ||
+		got.ClientID != device || string(got.Payload) != `{"online":false}` {
+		t.Errorf("after a dropped connection: %+v, want the last will", got)
+	}
+}
