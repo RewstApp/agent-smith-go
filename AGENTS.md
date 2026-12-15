@@ -8,7 +8,7 @@ This document provides technical details about Agent Smith's architecture and cl
 
 ## Overview
 
-Agent Smith is a lightweight, cross-platform agent that enables remote command execution through Rewst workflows. Each agent connects over MQTT to its command gateway - Azure IoT Hub by default, or any MQTT 3.1.1 broker you run (`"broker": "mqtt"`, sc-139471) - receives commands, executes them locally, and posts the results back over HTTPS.
+Agent Smith is a lightweight, cross-platform agent that enables remote command execution through Rewst workflows. Each agent connects over MQTT to its command gateway - Azure IoT Hub by default, or any MQTT 3.1.1 broker you run (`"broker": "mqtt"`, sc-139471) - receives commands, executes them locally, and posts the results back over HTTPS - or, on your own broker with `mqtt_results_topic` set (sc-143991), publishes them to that topic at QoS 1 instead.
 
 ## Agent Architecture
 
@@ -25,13 +25,13 @@ Agent Smith is a lightweight, cross-platform agent that enables remote command e
 ```
 Rewst Platform → Azure IoT Hub or your MQTT broker → Agent Smith → Local System
       ↑                                                                  ↓
-Results ← HTTPS postback ← Agent Smith ← Command Execution
+Results ← HTTPS postback (or mqtt_results_topic) ← Agent Smith ← Command Execution
 ```
 
 1. **Connection**: Agent establishes a TLS MQTT connection to IoT Hub (8883, falling back to WebSocket on 443) or to the broker `mqtt_broker_url` names
 2. **Message Reception**: Receives JSON commands on `devices/{device_id}/messages/devicebound/#` (IoT Hub) or `mqtt_command_topic` (default `agents/{device_id}/commands`)
 3. **Command Execution**: Runs commands using appropriate interpreter (PowerShell/Bash)
-4. **Result Posting**: Sends execution results back via HTTP webhook to Rewst platform
+4. **Result Posting**: Sends execution results back via HTTP webhook to Rewst platform, or publishes them to the generic broker's `mqtt_results_topic` as `{"post_id": ..., "result": ...}`, through the same retry and spool
 5. **Reconnection**: Automatic reconnection with exponential backoff on connection loss
 
 ## Client System Deployment
@@ -169,7 +169,7 @@ Commands execute using platform-appropriate interpreters (`internal/interpreter/
 2. **Interpreter Selection**: Platform detection or explicit override
 3. **Command Execution**: Shell command execution with output capture
 4. **Result Formatting**: JSON response with stdout, stderr, and exit code
-5. **Postback**: HTTP POST to Rewst webhook endpoint
+5. **Postback**: HTTP POST to Rewst webhook endpoint (or a QoS 1 publish to `mqtt_results_topic`)
 
 ### Security Considerations
 

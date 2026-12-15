@@ -850,3 +850,61 @@ func TestFixture_PostbackOnTheExtraPathRecordsItsPath(t *testing.T) {
 		t.Errorf("recorded %v", paths)
 	}
 }
+
+// What a device publishes outside the $iothub/ topics - an agent's results on
+// mqtt_results_topic (sc-143991) - is acknowledged and served by the control
+// surface with its topic, QoS and retain flag, JSON kept as JSON.
+func TestFixture_DevicePublishesAreRecorded(t *testing.T) {
+	brokerAddr, engineURL, _, clientTLS, _ := startFixture(t)
+	const device = "results-device"
+	c := connectDevice(t, brokerAddr, device, clientTLS, func(mqtt.Client, mqtt.Message) {})
+	defer c.Disconnect(100)
+
+	envelope := `{"post_id":"r1","result":{"output":"ok\n","error":""}}`
+	for _, p := range []struct {
+		topic   string
+		qos     byte
+		payload string
+	}{
+		{"agents/" + device + "/results", 1, envelope},
+		{"agents/" + device + "/other", 0, "plain text"},
+		{"$iothub/twin/PATCH/properties/reported/?$rid=1", 0, `{"agent_version":"v1"}`},
+	} {
+		tok := c.Publish(p.topic, p.qos, false, []byte(p.payload))
+		if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+			t.Fatalf("publish to %s: %v", p.topic, tok.Error())
+		}
+	}
+
+	read := func(query string) []devicePublish {
+		t.Helper()
+		resp, err := http.Get(engineURL + "/_control/publishes" + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var got []devicePublish
+		if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	// The QoS 0 publish has no PUBACK to wait on; give the broker a moment.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(read("")) < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond) // sleep-ok: poll interval
+	}
+
+	all := read("")
+	if len(all) != 2 {
+		t.Fatalf("recorded %+v, want the two non-$iothub publishes", all)
+	}
+	results := read("?topic=agents/" + device + "/results")
+	if len(results) != 1 || results[0].ClientID != device || results[0].QoS != 1 ||
+		results[0].Retain || string(results[0].Payload) != envelope {
+		t.Errorf("results topic: %+v", results)
+	}
+	if string(all[1].Payload) != `"plain text"` || all[1].QoS != 0 {
+		t.Errorf("a non-JSON publish: %+v", all[1])
+	}
+}
