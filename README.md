@@ -2927,7 +2927,7 @@ same machine, not a network endpoint an operator might need to tune.
 ## Build
 Required tools and packages:
 
-- [Go](https://go.dev/dl/) 1.27.4, the version `go.mod`'s `go` line names. CI installs that version from `go.mod` (`actions/setup-go`'s `go-version-file`), so `go.mod` is the one place to change it.
+- [Go](https://go.dev/dl/) 1.27.5, the version `go.mod`'s `go` line names. CI installs that version from `go.mod` (`actions/setup-go`'s `go-version-file`), so `go.mod` is the one place to change it.
 
 - [commitizen](https://commitizen-tools.github.io/commitizen/): To use a standardized description of commits. CI installs the version `.github/ci/requirements.txt` pins; install the same one:
   ```

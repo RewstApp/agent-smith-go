@@ -1,6 +1,6 @@
 module github.com/RewstApp/agent-smith-go
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/eclipse/paho.mqtt.golang v1.5.2
@@ -11,7 +11,7 @@ require (
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/hashicorp/go-plugin v1.8.0
 	github.com/shirou/gopsutil/v4 v4.26.11
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
 )
