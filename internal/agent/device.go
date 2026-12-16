@@ -65,12 +65,18 @@ type Device struct {
 	// topics the agent keeps its state and its presence on, retained
 	// (sc-143992): what the device twin's reported properties carry on IoT
 	// Hub, and whether the agent is online. {device_id} is substituted. The
-	// install writes the defaults here (WithStateTopicDefaults); empty turns
+	// install writes the defaults here (WithTopicDefaults); empty turns
 	// the topic off, so an agent installed before the fields existed
 	// publishes nothing new after an update. See ReportedTopic and
 	// StatusTopic.
 	MqttReportedTopic string `json:"mqtt_reported_topic,omitempty"`
 	MqttStatusTopic   string `json:"mqtt_status_topic,omitempty"`
+	// MqttDesiredTopic, with a generic broker, is the topic the agent reads
+	// its runtime settings from (sc-143995): one retained document with what
+	// the device twin's desired properties carry on IoT Hub. {device_id} is
+	// substituted. Like the two above, the install writes the default and
+	// empty is off. See DesiredTopic and ValidateDesiredTopic.
+	MqttDesiredTopic string `json:"mqtt_desired_topic,omitempty"`
 	// MqttAllowInsecure permits a tcp:// or ws:// MqttBrokerURL.
 	MqttAllowInsecure bool `json:"mqtt_allow_insecure,omitempty"`
 

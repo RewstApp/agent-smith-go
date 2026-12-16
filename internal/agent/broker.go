@@ -30,6 +30,9 @@ const (
 	// when the configuration names none (sc-143992).
 	DefaultMqttReportedTopic = "agents/{device_id}/reported"
 	DefaultMqttStatusTopic   = "agents/{device_id}/status"
+	// DefaultMqttDesiredTopic is the topic such an install gives it for its
+	// runtime settings (sc-143995).
+	DefaultMqttDesiredTopic = "agents/{device_id}/desired"
 
 	deviceIDPlaceholder = "{device_id}"
 )
@@ -60,7 +63,7 @@ func (d Device) CommandTopic() string {
 // device connects to IoT Hub, which has no topic to publish them to (install
 // refuses that combination; see ValidateResultsTopic).
 func (d Device) ResultsTopic() string {
-	return d.publishTopic(d.MqttResultsTopic)
+	return d.ownTopic(d.MqttResultsTopic)
 }
 
 // ReportedTopic is the topic the agent keeps its state on, retained
@@ -68,19 +71,26 @@ func (d Device) ResultsTopic() string {
 // the state is not published there - the field is empty, or the device
 // connects to IoT Hub, whose device twin carries it.
 func (d Device) ReportedTopic() string {
-	return d.publishTopic(d.MqttReportedTopic)
+	return d.ownTopic(d.MqttReportedTopic)
 }
 
 // StatusTopic is the topic the agent keeps its presence on, retained
 // (sc-143992): mqtt_status_topic with {device_id} substituted, empty when it
 // is off or the device connects to IoT Hub.
 func (d Device) StatusTopic() string {
-	return d.publishTopic(d.MqttStatusTopic)
+	return d.ownTopic(d.MqttStatusTopic)
 }
 
-// publishTopic is a generic broker's topic template with {device_id}
+// DesiredTopic is the topic the agent reads its runtime settings from
+// (sc-143995): mqtt_desired_topic with {device_id} substituted, empty when it
+// is off or the device connects to IoT Hub, whose device twin carries them.
+func (d Device) DesiredTopic() string {
+	return d.ownTopic(d.MqttDesiredTopic)
+}
+
+// ownTopic is a generic broker's topic template with {device_id}
 // substituted; empty for an empty template and on IoT Hub.
-func (d Device) publishTopic(template string) string {
+func (d Device) ownTopic(template string) string {
 	if !d.GenericBroker() || template == "" {
 		return ""
 	}
@@ -93,7 +103,7 @@ const maxTopicBytes = 65535
 
 // ValidateResultsTopic checks mqtt_results_topic; empty is valid. It needs
 // broker "mqtt", it cannot be set together with postback_url (both say where
-// results go), and it must pass checkPublishTopic. Config mode refuses an
+// results go), and it must pass checkOwnTopic. Config mode refuses an
 // install that fails it; the service ignores a saved value that fails it,
 // with one Error, and posts results over HTTPS.
 func (d Device) ValidateResultsTopic() error {
@@ -111,12 +121,12 @@ func (d Device) ValidateResultsTopic() error {
 			"postback_url and mqtt_results_topic both say where results go: set one",
 		)
 	}
-	return d.checkPublishTopic("mqtt_results_topic", d.ResultsTopic(), "a result", "results")
+	return d.checkOwnTopic("mqtt_results_topic", d.ResultsTopic(), "a result", "results")
 }
 
 // ValidateReportedTopic checks mqtt_reported_topic (sc-143992); empty is
 // valid and turns it off. It needs broker "mqtt", it must pass
-// checkPublishTopic, and it must be a topic of its own: the retained state
+// checkOwnTopic, and it must be a topic of its own: the retained state
 // would otherwise be replaced by a result or the presence. Config mode
 // refuses an install that fails it; the service ignores a saved value that
 // fails it, with one Error, and publishes no state.
@@ -142,10 +152,37 @@ func (d Device) ValidateStatusTopic() error {
 	)
 }
 
+// ValidateDesiredTopic checks mqtt_desired_topic (sc-143995) by the same
+// rules: the agent would otherwise read another device's settings (a
+// wildcard), its settings as a command, or what it publishes itself as its
+// settings. Only this check compares it with the topics the agent publishes
+// to, so a saved configuration that gives two of them one topic loses the
+// settings, not the state.
+func (d Device) ValidateDesiredTopic() error {
+	return d.validateOwnTopic(
+		"mqtt_desired_topic", d.MqttDesiredTopic, "the settings document", "settings",
+		"the runtime settings",
+		[][2]string{
+			{"mqtt_results_topic", d.ResultsTopic()},
+			{"mqtt_reported_topic", d.ReportedTopic()},
+			{"mqtt_status_topic", d.StatusTopic()},
+		},
+	)
+}
+
 // validateStateTopic checks one of the two state topics; others are the
 // settings it must not share a topic with, each with its topic.
 func (d Device) validateStateTopic(
 	key, template, one, own string,
+	others [][2]string,
+) error {
+	return d.validateOwnTopic(key, template, one, own, "the agent's state", others)
+}
+
+// validateOwnTopic checks a topic that carries one thing and nothing else;
+// twin names what the device twin carries in its place on IoT Hub.
+func (d Device) validateOwnTopic(
+	key, template, one, own, twin string,
 	others [][2]string,
 ) error {
 	if template == "" {
@@ -153,12 +190,12 @@ func (d Device) validateStateTopic(
 	}
 	if !d.GenericBroker() {
 		return fmt.Errorf(
-			"%s needs broker %q: with Azure IoT Hub the device twin carries the agent's state",
-			key, BrokerMQTT,
+			"%s needs broker %q: with Azure IoT Hub the device twin carries %s",
+			key, BrokerMQTT, twin,
 		)
 	}
-	topic := d.publishTopic(template)
-	if err := d.checkPublishTopic(key, topic, one, own); err != nil {
+	topic := d.ownTopic(template)
+	if err := d.checkOwnTopic(key, topic, one, own); err != nil {
 		return err
 	}
 	for _, other := range others {
@@ -172,14 +209,15 @@ func (d Device) validateStateTopic(
 	return nil
 }
 
-// WithStateTopicDefaults is the configuration an install saves for a generic
-// broker (sc-143992): mqtt_reported_topic and mqtt_status_topic filled in
-// with their defaults where the configuration names none. A default that
-// does not fit the topics the configuration does name - a command topic of
-// agents/{device_id}/# would receive both - is left out, and why is
-// returned: a configuration that installed before the fields existed still
-// installs. IoT Hub's configuration is returned as it is.
-func (d Device) WithStateTopicDefaults() (Device, []error) {
+// WithTopicDefaults is the configuration an install saves for a generic
+// broker (sc-143992): mqtt_reported_topic, mqtt_status_topic and
+// mqtt_desired_topic (sc-143995) filled in with their defaults where the
+// configuration names none. A default that does not fit the topics the
+// configuration does name - a command topic of agents/{device_id}/# would
+// receive all three - is left out, and why is returned: a configuration that
+// installed before the fields existed still installs. IoT Hub's configuration
+// is returned as it is.
+func (d Device) WithTopicDefaults() (Device, []error) {
 	if !d.GenericBroker() {
 		return d, nil
 	}
@@ -198,17 +236,24 @@ func (d Device) WithStateTopicDefaults() (Device, []error) {
 			left = append(left, err)
 		}
 	}
+	if d.MqttDesiredTopic == "" {
+		d.MqttDesiredTopic = DefaultMqttDesiredTopic
+		if err := d.ValidateDesiredTopic(); err != nil {
+			d.MqttDesiredTopic = ""
+			left = append(left, err)
+		}
+	}
 	return d, left
 }
 
-// checkPublishTopic checks a topic the agent publishes to, {device_id}
-// already substituted: it must not be empty, must be valid UTF-8 without NUL,
-// must hold no + or # wildcard, must fit MQTT's 65535 bytes, and must not be
-// one the command subscription matches - the agent would receive each message
-// it published as a command, answer it, and receive that answer in turn,
-// without end. key names the setting, one what a message is ("a result") and
+// checkOwnTopic checks a topic the agent publishes to or reads its settings
+// from, {device_id} already substituted: it must not be empty, must be valid
+// UTF-8 without NUL, must hold no + or # wildcard, must fit MQTT's 65535
+// bytes, and must not be one the command subscription matches - the agent
+// would receive each message on it as a command, answer it, and, where it
+// publishes there itself, receive that answer in turn, without end. key names the setting, one what a message is ("a result") and
 // own what the messages are ("results").
-func (d Device) checkPublishTopic(key, topic, one, own string) error {
+func (d Device) checkOwnTopic(key, topic, one, own string) error {
 	switch {
 	case topic == "":
 		return fmt.Errorf("%s is empty once {device_id} is substituted", key)

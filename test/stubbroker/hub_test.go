@@ -995,3 +995,62 @@ func TestFixture_RetainedMessagesAndTheLastWill(t *testing.T) {
 		t.Errorf("after a dropped connection: %+v, want the last will", got)
 	}
 }
+
+// In generic mode the desired properties are one retained document
+// (sc-143995): a new subscription gets it with the retain flag set, a live one
+// gets each replacement whole, and the same control sets both.
+func TestFixture_GenericDesiredDocumentIsRetained(t *testing.T) {
+	brokerAddr, engineURL, _, clientTLS, h := startFixture(t)
+	h.genericUser, h.genericPassword, h.genericTopic = "agent", "pass", "agents/{device_id}/commands"
+	const device, desired = "settings-device", "agents/settings-device/desired"
+
+	set := func(patch string) {
+		t.Helper()
+		resp, err := http.Post(
+			engineURL+"/_control/devices/"+device+"/desired",
+			"application/json", strings.NewReader(patch),
+		)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("set desired: %v %v", err, resp)
+		}
+		_ = resp.Body.Close()
+	}
+	set(`{"logging_level":"debug","worker_count":2}`)
+
+	c := mqtt.NewClient(mqtt.NewClientOptions().
+		AddBroker("tls://" + brokerAddr).
+		SetClientID(device).
+		SetUsername("agent").
+		SetPassword("pass").
+		SetTLSConfig(clientTLS).
+		SetAutoReconnect(false).
+		SetConnectTimeout(5 * time.Second))
+	if tok := c.Connect(); !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+		t.Fatalf("connect: %v", tok.Error())
+	}
+	defer c.Disconnect(250)
+	got := make(chan mqtt.Message, 4)
+	tok := c.Subscribe(desired, 1, func(_ mqtt.Client, m mqtt.Message) { got <- m })
+	if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+		t.Fatalf("subscribe: %v", tok.Error())
+	}
+	if qos := tok.(*mqtt.SubscribeToken).Result()[desired]; qos != 1 {
+		t.Errorf("granted QoS %d, want 1", qos)
+	}
+	receive := func(retained bool, want string) {
+		t.Helper()
+		select {
+		case m := <-got:
+			if m.Topic() != desired || m.Qos() != 1 || m.Retained() != retained ||
+				string(m.Payload()) != want {
+				t.Errorf("received %s qos%d retained=%t %s, want retained=%t %s",
+					m.Topic(), m.Qos(), m.Retained(), m.Payload(), retained, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s never arrived", want)
+		}
+	}
+	receive(true, `{"$version":1,"logging_level":"debug","worker_count":2}`)
+	set(`{"worker_count":null}`)
+	receive(false, `{"$version":2,"logging_level":"debug"}`)
+}

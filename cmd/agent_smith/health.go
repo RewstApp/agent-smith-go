@@ -218,6 +218,12 @@ const (
 	// steady stream of short commands beside a long one cannot publish at the
 	// spacing floor.
 	reportFinished
+	// reportSettings is a generic broker's settings document acknowledged
+	// (sc-143995): publish, always, since settings_ack changed. The twin's
+	// acknowledgements are published by twinSettingsLoop; a retained document
+	// is replaced whole, so there it takes one publisher, or an older copy
+	// could be the one that stays.
+	reportSettings
 )
 
 // reportHealth publishes the current health object and the running commands
@@ -325,7 +331,8 @@ func (svc *serviceContext) reportHealth(
 	// (sc-133003): --diagnostic's Fleet Health and the bundle read the file,
 	// and the bundle's proof that it withholds that line needs the file to
 	// hold the line the twin was sent.
-	fileChanged := reason == reportConnected || retry || !health.Same(svc.lastHealth) ||
+	fileChanged := reason == reportConnected || reason == reportSettings || retry ||
+		!health.Same(svc.lastHealth) ||
 		!slices.Equal(ids, svc.lastFileIDs) || !slices.Equal(lines, svc.lastFileLines) ||
 		props.ReleaseChannel != svc.lastFileChannel
 	svc.lastHealth = health
@@ -424,11 +431,31 @@ func (svc *serviceContext) healthLoop(
 	defer heartbeatTicker.Stop()
 	var deferred *time.Timer
 	var deferredC <-chan time.Time
+	deferredReason := reportFinished
 	defer func() {
 		if deferred != nil {
 			deferred.Stop()
 		}
 	}()
+	// spaced reports now, or at the end of the spacing floor.
+	spaced := func(reason reportReason) {
+		if deferredC != nil {
+			// Already waiting; the deferred publish reports the state then.
+			// One for the settings goes out whatever else holds.
+			if reason == reportSettings {
+				deferredReason = reason
+			}
+			return
+		}
+		recent, wait := svc.recentPublish()
+		if !recent {
+			svc.reportHealth(ctx, client, notifier, logger, reason)
+			return
+		}
+		deferredReason = reason
+		deferred = time.NewTimer(wait)
+		deferredC = deferred.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -442,20 +469,12 @@ func (svc *serviceContext) healthLoop(
 				svc.reportHealth(ctx, client, notifier, logger, reportHeartbeat)
 			}
 		case <-kick:
-			if deferredC != nil {
-				// Already waiting; the deferred publish reports the state then.
-				continue
-			}
-			recent, wait := svc.recentPublish()
-			if !recent {
-				svc.reportHealth(ctx, client, notifier, logger, reportFinished)
-				continue
-			}
-			deferred = time.NewTimer(wait)
-			deferredC = deferred.C
+			spaced(reportFinished)
+		case <-svc.settingsAcked:
+			spaced(reportSettings)
 		case <-deferredC:
 			deferredC = nil
-			svc.reportHealth(ctx, client, notifier, logger, reportFinished)
+			svc.reportHealth(ctx, client, notifier, logger, deferredReason)
 		case <-svc.healthRetime:
 			// The twin changed an interval (sc-132991): re-arm the ticker
 			// whose interval changed, counting from now, so a shorter one

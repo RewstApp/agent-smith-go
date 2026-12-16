@@ -3,6 +3,7 @@ package mqtt
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,21 @@ func TestNewClientOptions_TheLastWill(t *testing.T) {
 // Core by default). The last output line is at most 256 bytes, each of which
 // JSON can turn into six.
 func TestReportedProperties_LargestDocument(t *testing.T) {
+	// Every runtime setting acknowledged with a long reason (sc-143995).
+	acks := map[string]SettingAck{}
+	for i := range 16 {
+		acks[fmt.Sprintf("postback_base_retry_backoff_second%d", i)] = SettingAck{
+			Value:          json.RawMessage(`2147483647`),
+			Status:         "unsupported",
+			DesiredVersion: 1 << 40,
+			Detail:         strings.Repeat("d", 80),
+		}
+	}
+	data, _ := json.Marshal(acks)
+	t.Logf("16 acknowledgements: %d bytes", len(data))
+	if len(data) > 4<<10 {
+		t.Errorf("16 acknowledgements: %d bytes, over the 4 KB the README allows for", len(data))
+	}
 	size := func(commands int, line string) int {
 		progress := &CommandsProgress{}
 		for range commands {
@@ -132,6 +148,7 @@ func TestReportedProperties_LargestDocument(t *testing.T) {
 			AgentVersion: "v1.2.3",
 			Health:       &Health{LastConnectionError: strings.Repeat("e", 1024)},
 			Commands:     progress,
+			SettingsAck:  acks,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -145,7 +162,8 @@ func TestReportedProperties_LargestDocument(t *testing.T) {
 		line     string
 		max      int
 	}{
-		{"the default 10 workers", agent.DefaultWorkerCount, escaped, 20 << 10},
+		{"the default 10 workers", agent.DefaultWorkerCount, escaped, 24 << 10},
+		{"AWS IoT Core's 128 KB, 30 workers twice over a reconnect", 60, escaped, 128 << 10},
 		{"256 workers, plain output", agent.MaxWorkerCount, plain, 128 << 10},
 		{"256 workers, every byte escaped", agent.MaxWorkerCount, escaped, 500 << 10},
 	} {

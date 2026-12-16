@@ -147,11 +147,12 @@ func stateDevice() agent.Device {
 
 // runStateService runs the service for device against client and returns the
 // options each connection was made with, a function that stops it and returns
-// its log, and its health directory.
+// its log, and its health directory, which holds its config.json too.
 func runStateService(
 	t *testing.T,
 	device agent.Device,
 	client pahomqtt.Client,
+	change ...func(*serviceContext),
 ) (options func() []*pahomqtt.ClientOptions, stop func() string, healthDir string) {
 	t.Helper()
 	tmpDir := t.TempDir()
@@ -179,6 +180,9 @@ func runStateService(
 		Executor:      &mockExecutor{},
 		updatesDir:    filepath.Join(tmpDir, "updates"),
 		healthFileDir: tmpDir,
+	}
+	for _, c := range change {
+		c(svc)
 	}
 	stopCh := make(chan struct{})
 	done := make(chan service.ServiceExitCode, 1)
@@ -329,7 +333,15 @@ func TestExecute_AGenericBrokerWithoutStateTopicsPublishesNothing(t *testing.T) 
 	if options()[0].WillEnabled {
 		t.Error("the connection has a last will")
 	}
-	for _, want := range []string{"mqtt_reported_topic is not set", "mqtt_status_topic is not set"} {
+	for _, op := range client.operations() {
+		if op.what == "subscribe" && op.topic != "agents/dev-1/commands" {
+			t.Errorf("subscribed to %q", op.topic)
+		}
+	}
+	for _, want := range []string{
+		"mqtt_reported_topic is not set", "mqtt_status_topic is not set",
+		"mqtt_desired_topic is not set",
+	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("the skipped features do not name %q:\n%s", want, log)
 		}
@@ -480,24 +492,33 @@ func TestAnnounceStopped_AFailureIsLoggedAndReturns(t *testing.T) {
 	}
 }
 
-func TestValidStateTopics_IgnoresAnInvalidOneOnce(t *testing.T) {
+func TestValidTopics_IgnoresAnInvalidOneOnce(t *testing.T) {
 	var buf bytes.Buffer
 	logger := hclog.New(&hclog.LoggerOptions{Output: &buf})
 	device := stateDevice()
+	device.MqttDesiredTopic = agent.DefaultMqttDesiredTopic
 	device.MqttCommandTopic = "agents/{device_id}/#"
-	got := validStateTopics(device, logger)
-	if got.MqttReportedTopic != "" || got.MqttStatusTopic != "" {
+	got := validTopics(device, logger)
+	if got.MqttReportedTopic != "" || got.MqttStatusTopic != "" || got.MqttDesiredTopic != "" {
 		t.Errorf("topics the agent would read back were kept: %+v", got)
 	}
-	for _, key := range []string{"mqtt_reported_topic", "mqtt_status_topic"} {
+	for _, key := range []string{"mqtt_reported_topic", "mqtt_status_topic", "mqtt_desired_topic"} {
 		if strings.Count(buf.String(), "Ignoring the configured "+key) != 1 {
 			t.Errorf("%s was not refused once:\n%s", key, buf.String())
 		}
 	}
 
+	// The settings on the state's topic: the state stays, the settings go.
+	shared := stateDevice()
+	shared.MqttDesiredTopic = shared.MqttReportedTopic
+	if got := validTopics(shared, hclog.NewNullLogger()); got.MqttReportedTopic == "" ||
+		got.MqttDesiredTopic != "" {
+		t.Errorf("one topic for both: %q and %q", got.MqttReportedTopic, got.MqttDesiredTopic)
+	}
+
 	buf.Reset()
 	hub := agent.Device{DeviceId: "d", SharedAccessKey: "k", AzureIotHubHost: "h"}
-	if got := validStateTopics(hub, logger); got.MqttReportedTopic != "" || buf.Len() != 0 {
+	if got := validTopics(hub, logger); got.MqttReportedTopic != "" || buf.Len() != 0 {
 		t.Errorf("IoT Hub: %+v\n%s", got, buf.String())
 	}
 }
@@ -529,24 +550,28 @@ func TestRunConfig_SavesTheStateTopics(t *testing.T) {
 
 	got, _, err := install(t, func(*agent.Device) {})
 	if err != nil || got.MqttReportedTopic != agent.DefaultMqttReportedTopic ||
-		got.MqttStatusTopic != agent.DefaultMqttStatusTopic {
-		t.Errorf("defaults: %q, %q, %v", got.MqttReportedTopic, got.MqttStatusTopic, err)
+		got.MqttStatusTopic != agent.DefaultMqttStatusTopic ||
+		got.MqttDesiredTopic != agent.DefaultMqttDesiredTopic {
+		t.Errorf("defaults: %q, %q, %q, %v",
+			got.MqttReportedTopic, got.MqttStatusTopic, got.MqttDesiredTopic, err)
 	}
 
 	got, log, err := install(t, func(d *agent.Device) {
 		d.MqttCommandTopic = "agents/{device_id}/#"
 	})
-	if err != nil || got.MqttReportedTopic != "" || got.MqttStatusTopic != "" {
-		t.Errorf("a command topic over the defaults: %q, %q, %v",
-			got.MqttReportedTopic, got.MqttStatusTopic, err)
+	if err != nil || got.MqttReportedTopic != "" || got.MqttStatusTopic != "" ||
+		got.MqttDesiredTopic != "" {
+		t.Errorf("a command topic over the defaults: %q, %q, %q, %v",
+			got.MqttReportedTopic, got.MqttStatusTopic, got.MqttDesiredTopic, err)
 	}
-	if strings.Count(log, "A default topic does not fit this configuration") != 2 {
+	if strings.Count(log, "A default topic does not fit this configuration") != 3 {
 		t.Errorf("the topics left off were not named:\n%s", log)
 	}
 
 	for want, change := range map[string]func(*agent.Device){
 		"mqtt_reported_topic": func(d *agent.Device) { d.MqttReportedTopic = "agents/#" },
 		"mqtt_status_topic":   func(d *agent.Device) { d.MqttStatusTopic = "agents/{device_id}/commands" },
+		"mqtt_desired_topic":  func(d *agent.Device) { d.MqttDesiredTopic = "agents/+/desired" },
 	} {
 		if _, _, err := install(t, change); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("an invalid %s: %v", want, err)

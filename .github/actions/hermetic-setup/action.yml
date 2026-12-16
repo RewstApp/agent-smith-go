@@ -54,9 +54,9 @@ inputs:
       endpoint serves broker "mqtt" with that URL, login, the stub's CA as
       mqtt_ca_pem and that topic - and without IoT Hub's shared_access_key
       and azure_iot_hub_host, which a generic broker does not need. It names
-      no mqtt_reported_topic or mqtt_status_topic, so the install gives the
-      agent the defaults, agents/{device_id}/reported and .../status
-      (sc-143992).
+      no mqtt_reported_topic, mqtt_status_topic or mqtt_desired_topic, so the
+      install gives the agent the defaults, agents/{device_id}/reported,
+      .../status (sc-143992) and .../desired (sc-143995).
     required: false
     default: "false"
   results_topic:

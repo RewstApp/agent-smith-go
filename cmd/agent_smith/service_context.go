@@ -184,6 +184,11 @@ type serviceContext struct {
 	// (sc-132991); buffered, never blocks the settings path. nil before the
 	// service starts.
 	healthRetime chan struct{}
+	// settingsAcked tells the same reporter that a generic broker's settings
+	// document changed the acknowledgements the reported document carries
+	// (sc-143995); buffered, never blocks the settings path. nil before the
+	// service starts.
+	settingsAcked chan struct{}
 	// commands is how a cancel request reaches a command: the running ones
 	// by post id, and those cancelled before they started (sc-132990).
 	// cancelledQueued counts the latter, for the health object's
