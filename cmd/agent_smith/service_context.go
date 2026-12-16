@@ -133,6 +133,10 @@ type serviceContext struct {
 	// genericNoted records that the IoT Hub features a generic MQTT broker
 	// skips have been named in the log, once per process (sc-139471).
 	genericNoted atomic.Bool
+	// reportFailing is set while the publishes to a generic broker's
+	// mqtt_reported_topic fail (sc-143992), so the failure and the recovery
+	// are each logged once.
+	reportFailing atomic.Bool
 	// sampleProcess reads the process's resource usage for the health
 	// object (sc-132992); nil is agent.SampleProcessUsage. Tests only.
 	sampleProcess func(context.Context) (agent.ProcessUsage, error)

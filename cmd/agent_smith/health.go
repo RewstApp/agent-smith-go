@@ -221,10 +221,17 @@ const (
 )
 
 // reportHealth publishes the current health object and the running commands
-// to the device twin when the reason calls for it, and leaves a copy in the
-// data directory for --diagnostic when the health or the set of running
-// commands changed. A failed publish is a Warn: the twin is informational and
-// must never affect command handling. It reports whether it published.
+// to the device twin, or to a generic broker's mqtt_reported_topic
+// (sc-143992), when the reason calls for it, and leaves a copy in the data
+// directory for --diagnostic when the health or the set of running commands
+// changed. A failed publish is a Warn: the report is informational and must
+// never affect command handling. It reports whether it published.
+//
+// Three things differ on a generic broker. A publish that failed is tried
+// again at the next tick even if the state has since returned to what was
+// last published: the broker may hold the failed one, whose PUBACK alone was
+// lost. The Warn is logged once until a publish succeeds. And health.json is
+// written even then, as it was when such a broker was told nothing.
 func (svc *serviceContext) reportHealth(
 	ctx context.Context,
 	client mqtt.Client,
@@ -258,6 +265,8 @@ func (svc *serviceContext) reportHealth(
 			return false
 		}
 	}
+	generic := svc.currentDevice().GenericBroker()
+	retry := generic && failed
 	health := svc.healthSnapshot(ctx, notifier, logger)
 	props := svc.reportedBase()
 	props.Health = health
@@ -270,23 +279,40 @@ func (svc *serviceContext) reportHealth(
 		// the file beside the config it must agree with.
 		svc.healthMu.Lock()
 		pendingClear := lastInFlight && !inFlight
-		same := health.Same(svc.lastHealth) && !pendingClear &&
+		same := health.Same(svc.lastHealth) && !pendingClear && !retry &&
 			props.ReleaseChannel == svc.lastFileChannel
 		svc.healthMu.Unlock()
 		if same {
 			return false
 		}
 	}
-	err := svc.publishReported(client, props, healthReportRID)
+	err := svc.publishReported(ctx, client, props, healthReportRID)
 	svc.healthMu.Lock()
 	svc.lastAttemptAt = time.Now()
 	svc.publishFailed = err != nil
 	svc.healthMu.Unlock()
 	if err != nil {
-		if ctx.Err() == nil {
+		switch {
+		case ctx.Err() != nil:
+		case generic:
+			if !svc.reportFailing.Swap(true) {
+				logger.Warn(
+					"Failed to publish the agent's state; trying again at each report",
+					"topic", svc.currentDevice().ReportedTopic(),
+					"error", err,
+				)
+			}
+			svc.writeHealthFile(&props, logger)
+		default:
 			logger.Warn("Failed to update device twin fleet health", "error", err)
 		}
 		return false
+	}
+	if svc.reportFailing.Swap(false) {
+		logger.Info(
+			"The agent's state is published again",
+			"topic", svc.currentDevice().ReportedTopic(),
+		)
 	}
 	if ctx.Err() != nil {
 		return false
@@ -299,7 +325,7 @@ func (svc *serviceContext) reportHealth(
 	// (sc-133003): --diagnostic's Fleet Health and the bundle read the file,
 	// and the bundle's proof that it withholds that line needs the file to
 	// hold the line the twin was sent.
-	fileChanged := reason == reportConnected || !health.Same(svc.lastHealth) ||
+	fileChanged := reason == reportConnected || retry || !health.Same(svc.lastHealth) ||
 		!slices.Equal(ids, svc.lastFileIDs) || !slices.Equal(lines, svc.lastFileLines) ||
 		props.ReleaseChannel != svc.lastFileChannel
 	svc.lastHealth = health
@@ -316,8 +342,12 @@ func (svc *serviceContext) reportHealth(
 	if fileChanged {
 		svc.writeHealthFile(&props, logger)
 	}
+	reported := "Device twin fleet health updated"
+	if generic {
+		reported = "Fleet health reported"
+	}
 	logger.Debug(
-		"Device twin fleet health updated",
+		reported,
 		"journal_pending", health.Journal.Pending,
 		"journal_degraded", health.Journal.Degraded,
 		"spool_entries", health.Spool.Entries,

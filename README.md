@@ -45,8 +45,8 @@ rewst_agent_config.win.exe --org-id YOUR_ORG_ID --config-url CONFIG_URL --config
 - `--release-channel`: the auto-update channel, `stable` (default: full releases only) or `beta` (pre-releases too; see "Release channels" under "Verified, Version-Gated Auto-Updates"). On `--update` the saved channel is kept unless the flag is given.
 - `--update-window`: the local time of day an auto-update may restart the agent, `HH:MM-HH:MM` (it may cross midnight, e.g. `22:00-04:00`); empty, the default, means any time. See "Auto-Update Maintenance Window". On `--update` the saved window is kept unless the flag is given, and `--update-window ""` clears it.
 - `--mqtt-qos`: MQTT subscription QoS level (`0` = at-most-once, `1` = at-least-once). Defaults to `1` when omitted. Azure IoT Hub does not support QoS 2.
-- `--health-report-interval-seconds`: how often a changed fleet-health object is re-published to the device twin (default `60`; see "Fleet Health in the Device Twin"). IoT Hub only: with your own MQTT broker there is no twin and only `health.json` is kept.
-- `--command-heartbeat-seconds`: how often a running command's progress is published to the device twin (default `30`; see "Progress heartbeats for running commands"). IoT Hub only, like the health interval.
+- `--health-report-interval-seconds`: how often a changed fleet-health object is re-published to the device twin (default `60`; see "Fleet Health in the Device Twin"), or, with your own MQTT broker, to `mqtt_reported_topic` (see "State and presence over the broker").
+- `--command-heartbeat-seconds`: how often a running command's progress is published to the device twin (default `30`; see "Progress heartbeats for running commands"), or, like the health interval, to `mqtt_reported_topic`.
 - `--update-verify-seconds`: how long a verified update - an auto-update, or `--update --verify-update` - waits for the new release to subscribe before it reinstalls the previous one (default `300`; see "Rolling back a failed update").
 - `--verify-update` (`--update` only, not saved): wait for the updated agent to subscribe, reinstall the previous version and `config.json` when it does not, and exit `0` only once it has subscribed (`1` nothing changed, `3` rolled back, `4` the rollback failed). See "Verifying a manual update" under "Rolling back a failed update".
 - `--postback-url`: an `https://` URL with one `{post_id}` the command results are posted to, e.g. `https://results.example.com/agent-smith/{post_id}`, instead of `https://{rewst_engine_host}/webhooks/custom/action/{post_id}` (see step 6, "The result postback"). On `--update` it changes only when given, and `--postback-url ""` restores the default.
@@ -133,6 +133,8 @@ broker - Mosquitto, EMQX, HiveMQ, a cloud MQTT service - by answering with
 | `mqtt_ca_pem` | PEM certificates trusted on top of the system store, for a broker whose certificate a private CA issued |
 | `mqtt_command_topic` | the topic commands arrive on, default `agents/{device_id}/commands`; every `{device_id}` is replaced. Subscribed at `mqtt_qos` (default 1) |
 | `mqtt_results_topic` | optional, no default: the topic each command's result is **published** to instead of being POSTed (step 6), e.g. `agents/{device_id}/results`; every `{device_id}` is replaced. With it set, `rewst_engine_host` is not required. See "Results over the broker" below |
+| `mqtt_reported_topic` | the topic the agent keeps its **state** on, retained: version, release channel, fleet health and running commands; every `{device_id}` is replaced. Left out, the install writes the default, `agents/{device_id}/reported`. See "State and presence over the broker" below |
+| `mqtt_status_topic` | the topic the agent keeps its **presence** on, retained: online or offline; every `{device_id}` is replaced. Left out, the install writes the default, `agents/{device_id}/status`. Same section |
 | `mqtt_allow_insecure` | `true` permits `tcp://` and `ws://` |
 
 The client id is `device_id`, so give every host its own, as with IoT Hub.
@@ -149,12 +151,11 @@ the results come back over the broker too (below).
 
 **What only IoT Hub provides is skipped**, named once in an Info line when
 the agent first connects (`Connected to a generic MQTT broker; IoT Hub
-features are skipped`): the SAS token renewal; the device twin's reported
-properties (`agent_version`, `release_channel`); the runtime settings and
-their `settings_ack`; and the fleet-health and command-progress publishes.
-`health.json` is still written, so `--diagnostic` and the bundle still show
-the agent's state. Mapping the twin's features onto plain topics is a
-follow-up.
+features are skipped`): the SAS token renewal, and the runtime settings with
+their `settings_ack`. What the device twin's reported properties carry goes
+to `mqtt_reported_topic` instead (below); with that topic or
+`mqtt_status_topic` off, the line names it too. `health.json` is written
+either way, so `--diagnostic` and the bundle show the agent's state.
 
 A Mosquitto broker for it:
 
@@ -171,18 +172,24 @@ acl_file /etc/mosquitto/acl
 
 ```
 # /etc/mosquitto/acl: the sender writes every device's commands and reads
-# every device's results; each device reads only its own commands and
-# writes only its own results (%c is the client id, the device_id)
+# every device's results, state and presence; each device reads only its own
+# commands and writes only its own topics (%c is the client id, the device_id)
 user rewst-sender
 topic write agents/+/commands
 topic read agents/+/results
+topic read agents/+/reported
+topic read agents/+/status
 
 pattern read agents/%c/commands
 pattern write agents/%c/results
+pattern write agents/%c/reported
+pattern write agents/%c/status
 ```
 
-The two `results` lines are for `mqtt_results_topic` (below); without it a
-device publishes nothing.
+The two `results` lines are for `mqtt_results_topic`, and the `reported` and
+`status` ones for the agent's state and presence (both below). `reported`
+holds the last line each running command printed, so give it to the readers
+you would give the results to.
 
 Create the logins - `-c` creates the file, so use it for the first one only -
 and reload Mosquitto:
@@ -269,6 +276,112 @@ on the topic at QoS 1 in its envelope and the stand-in engine receives no
 postback; then the device is dropped from the broker while a command runs,
 its result is spooled, and once the device is back the flush publishes it.
 
+#### State and presence over the broker
+
+On IoT Hub the device twin says what the agent is doing, and the hub says
+whether it is connected. Your own broker gets both from two **retained**
+messages per device (sc-143992), so a subscriber has the current one the
+moment it subscribes and needs no database of its own:
+
+| Topic | Holds |
+|---|---|
+| `mqtt_reported_topic`, default `agents/{device_id}/reported` | the agent's state: what the twin's reported properties carry on IoT Hub |
+| `mqtt_status_topic`, default `agents/{device_id}/status` | the agent's presence: online, stopped or lost |
+
+**The state** is one JSON document in the twin's shape, published at QoS 1:
+
+```json
+{
+  "agent_version": "v1.15.0",
+  "release_channel": "stable",
+  "health": { "uptime_seconds": 86400, "journal": { "pending": 0 }, "...": "..." },
+  "commands": { "in_flight": [ { "post_id": "my-run-42", "elapsed_seconds": 30, "last_output_line": "50%", "...": "..." } ] }
+}
+```
+
+`health` is described in "Fleet Health in the Device Twin" and
+`commands.in_flight` in "Progress heartbeats for running commands"; every
+field means the same here. A twin merges what it is sent, a retained message
+is replaced, so each publish is the **whole** document. It is published when
+the twin would be updated: after each subscribe, when the health changed
+(checked every `--health-report-interval-seconds`, 60 by default), every
+`--command-heartbeat-seconds` (30) while a command runs, and once more as
+soon as the last one finishes. A publish the broker does not acknowledge
+within 10 s is logged once (`Failed to publish the agent's state`), tried
+again at the next of those, and never holds up a command.
+
+**The presence** is one of three messages, also at QoS 1:
+
+| Message | Means |
+|---|---|
+| `{"online": true, "since": "2026-12-15T10:00:00Z", "agent_version": "v1.15.0"}` | subscribed to its commands since then; published after each subscribe |
+| `{"online": false, "reason": "stopped"}` | the service was stopped: by an operator, a shutdown, an update or an uninstall |
+| `{"online": false}` | the connection was lost: the agent's MQTT **last will**, which the broker itself publishes when the connection ends without a goodbye - a crash, a power cut, a network gone |
+
+A broker notices a silent loss by the missed keepalive: the agent's is 30 s,
+so `online` turns `false` within about 45 s of the network going. A
+subscriber should act on `online` and treat `reason` as detail. `online:
+true` says the agent is connected, not that it is idle or healthy; that is in
+the state's `health`.
+
+Watch a fleet with:
+
+```bash
+mosquitto_sub -h mqtt.your.server -p 8883 --cafile ca.pem -u rewst-sender -P '...' -q 1 \
+  -t 'agents/+/status' -t 'agents/+/reported' -v
+```
+
+Retained messages outlive the agent. After uninstalling one for good, clear
+its topics with an empty retained message (`mosquitto_pub ... -r -n -t
+agents/web-01-device/status`, and the same for `reported`), or it stays in
+the list as stopped.
+
+**Let the device publish there before you install.** MQTT 3.1.1 lets a broker
+answer a publish its access rules forbid by acknowledging and dropping it, as
+Mosquitto does, or by **closing the connection**, and some refuse the login
+over a last will they do not allow: the agent then reconnects in a loop.
+AWS IoT Core, for one, needs `iot:Publish` and `iot:RetainPublish` on both
+topics and the `LastWill` connect attribute in the device's policy.
+
+**Size.** The state grows by about 450 bytes per running command, up to
+1.8 KB when its last output line (256 bytes at most) is all characters JSON
+has to escape: under 20 KB for the default 10 workers, and at
+`--worker-count 256` about 120 KB of ordinary output or 450 KB at worst (with
+UUID post ids; a longer `post_id` adds its own length). Mosquitto
+(2,000,000 bytes since 2.1) and EMQX (1 MB) take that by default; AWS IoT
+Core's fixed 128 KB does not, so keep `--worker-count` at 30 or less there
+(that leaves room for a reconnect, when the previous connection's workers can
+still be finishing commands beside the new ones). A broker can disconnect a
+client that sends more than it takes.
+
+The rules, checked at install (`--config-json` included) and at service
+start, for both topics:
+
+- `"broker": "mqtt"` is required; with IoT Hub the fields are refused.
+- Once `{device_id}` is replaced it must be a topic a client may publish to:
+  no `+` or `#`, no NUL, at most 65535 bytes.
+- It must not be a topic `mqtt_command_topic` receives: the agent would read
+  its own state as a command.
+- The state, the presence and the results each need a topic of their own.
+
+A default that breaks one of these against the topics you did set - with a
+command topic of `agents/{device_id}/#`, say - does not fail the install: it
+is left off with a Warn (`A default topic does not fit this configuration and
+is left off`). A saved value that breaks one is ignored at service start with
+one Error (`Ignoring the configured mqtt_reported_topic`, or
+`mqtt_status_topic`), and nothing is published there. A valid one is named
+once: `The agent's state is published to the broker, retained:
+topic=agents/web-01-device/reported qos=1`.
+
+**Agents that are already installed.** The defaults are written into
+`config.json` by the install, and the service publishes only to what it finds
+there. An agent installed on your broker before these fields existed
+therefore publishes nothing new when it updates itself - it cannot be
+disconnected over access rules nobody has changed yet - and starts once you
+reinstall it. For the same reason an empty `mqtt_reported_topic` or
+`mqtt_status_topic` in `config.json` (then restart the service) turns that
+topic off, until the next install fills it in.
+
 **Switching an installed agent, or changing its broker settings:** they come
 only from the config endpoint, at install. `--update` keeps them as they
 are (it has no flags for them), and the device twin cannot change them -
@@ -288,7 +401,11 @@ generic broker that checks a username and password and delivers on
 with no IoT Hub fields at all, runs a command with its postback asserted,
 logs the refusal (`bad user name or password`) when the broker's password
 changes under it, logs in again once it is restored, and never writes the
-password to its log.
+password to its log. The same run reads the retained messages on the default
+topics: the version, the health and a running command's progress in the
+state, and a presence that says online, offline from the last will when the
+password change cuts the connection, online again, and stopped after the
+service is.
 
 ### 1. Install against your endpoint
 
@@ -393,6 +510,7 @@ Answer `200` with the configuration under one key:
 | `rewst_engine_host` | required unless `postback_url` or `mqtt_results_topic` is set | the host the agent posts results to (step 6): a bare host name, optionally with a port (`engine.your.server:8443`), no scheme or path |
 | `postback_url` | checked when set | an `https://` template with one `{post_id}` the results are posted to instead (step 6, sc-139472); `--postback-url` at install wins over the endpoint's value |
 | `mqtt_results_topic` | checked when set | with `"broker": "mqtt"`, the topic results are published to instead of posted (sc-143991); refused with IoT Hub, beside `postback_url`, with a wildcard, or on a topic the command subscription receives. See "Results over the broker" |
+| `mqtt_reported_topic`, `mqtt_status_topic` | checked when set | with `"broker": "mqtt"`, the topics the agent keeps its state and its presence on, retained (sc-143992); left out, the install saves `agents/{device_id}/reported` and `agents/{device_id}/status`. Refused with IoT Hub, with a wildcard, on a topic the command subscription receives, or when two of the state, presence and results topics are the same. See "State and presence over the broker" |
 | `shared_access_key` | required for IoT Hub | the device's IoT Hub shared access key (base64; a malformed key passes the install and fails when the service starts) |
 | `azure_iot_hub_host` | required for IoT Hub | the IoT Hub host name |
 | `rewst_org_id` | not checked | **must equal `--org-id`**: it is never validated or compared, but the running service derives the scripts and updates directories, the `get_installation` answer and the `--update` helper's `--org-id` from it, so a mismatch splits the installation across two org ids and the agent never updates |
@@ -1001,7 +1119,8 @@ Directory Cannot Be Removed" below).
 2. Receives command execution requests from Rewst workflows
 3. Executes commands using PowerShell (Windows) or Bash (Unix/Linux/macOS)
 4. Returns results back to the Rewst platform over HTTPS, or publishes them to your own broker (`mqtt_results_topic`)
-5. Supports system information collection and custom plugins
+5. Reports its version, health and running commands in the IoT Hub device twin, or on your own broker's `mqtt_reported_topic` with its presence on `mqtt_status_topic`
+6. Supports system information collection and custom plugins
 
 ### Message Delivery Guarantee
 
@@ -2104,7 +2223,10 @@ own condition stayed in the log file on the endpoint, so a device whose results
 were piling up in the postback spool, whose command journal had degraded to
 in-memory acceptance, or whose notification plugin was crash-looping was
 invisible from Rewst until a customer noticed. Since sc-129687 the agent also
-reports a `health` object, assembled from the counters it already keeps:
+reports a `health` object, assembled from the counters it already keeps. With
+your own MQTT broker there is no twin: the same object is in the retained
+message on `mqtt_reported_topic` (sc-143992, see "State and presence over the
+broker").
 
 ```json
 "health": {
@@ -3107,7 +3229,7 @@ A unit test may not synchronise with a goroutine, or assert that nothing happene
 
 #### Bounding the e2e jobs
 
-The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688; `syslog` turned on and a command's completion found in the system log, sc-139470) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; and the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996) and `hermetic-generic-broker` (a generic MQTT broker as the gateway: a command over its topic, a refused login logged without the password, sc-139471) and `hermetic-results-topic` (results published to the generic broker's `mqtt_results_topic` instead of posted: one on the topic in its envelope with no postback, and one spooled while the device was off the broker and published by the flush once it was back, sc-143991); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks, release channels and the rollback of a failed update, startup sweeps, event log forwarding across restarts on Windows, the install refused for a configuration without a `device_id`, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
+The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688; `syslog` turned on and a command's completion found in the system log, sc-139470) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; and the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996) and `hermetic-generic-broker` (a generic MQTT broker as the gateway: a command over its topic, a refused login logged without the password, sc-139471; the agent's state and presence retained on their default topics, with the last will when the connection is cut and `stopped` after a clean stop, sc-143992) and `hermetic-results-topic` (results published to the generic broker's `mqtt_results_topic` instead of posted: one on the topic in its envelope with no postback, and one spooled while the device was off the broker and published by the flush once it was back, sc-143991); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks, release channels and the rollback of a failed update, startup sweeps, event log forwarding across restarts on Windows, the install refused for a configuration without a `device_id`, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
 
 #### Go e2e scenarios (`test/e2e`)
 

@@ -43,6 +43,14 @@ func validateConfiguration(device agent.Device) error {
 	if err := device.ValidateResultsTopic(); err != nil {
 		return err
 	}
+	// The topics the agent keeps its state and presence on (sc-143992), by
+	// the same rules, and each a topic of its own.
+	if err := device.ValidateReportedTopic(); err != nil {
+		return err
+	}
+	if err := device.ValidateStatusTopic(); err != nil {
+		return err
+	}
 	// IoT Hub's shared_access_key and azure_iot_hub_host, or a generic
 	// broker's URL, credential and TLS material (sc-139471).
 	return device.ValidateBroker()
@@ -96,6 +104,22 @@ func runConfig(params *configContext) error {
 
 	if err := validateConfiguration(response.Configuration); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
+	}
+
+	// A generic broker's agent keeps its state and its presence on two topics
+	// of its own unless the configuration names others (sc-143992). The
+	// defaults are written here, not assumed by the service: some brokers
+	// refuse a login or drop a connection whose last will or publish their
+	// access rules do not allow, so an installed agent must not start using
+	// the topics because it updated itself.
+	var leftOut []error
+	response.Configuration, leftOut = response.Configuration.WithStateTopicDefaults()
+	for _, err := range leftOut {
+		logger.Warn(
+			"A default topic does not fit this configuration and is left off; set it to publish there",
+			"reason",
+			err,
+		)
 	}
 
 	response.Configuration.LoggingLevel = utils.LoggingLevel(params.LoggingLevel)

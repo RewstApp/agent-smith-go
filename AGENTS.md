@@ -8,7 +8,7 @@ This document provides technical details about Agent Smith's architecture and cl
 
 ## Overview
 
-Agent Smith is a lightweight, cross-platform agent that enables remote command execution through Rewst workflows. Each agent connects over MQTT to its command gateway - Azure IoT Hub by default, or any MQTT 3.1.1 broker you run (`"broker": "mqtt"`, sc-139471) - receives commands, executes them locally, and posts the results back over HTTPS - or, on your own broker with `mqtt_results_topic` set (sc-143991), publishes them to that topic at QoS 1 instead.
+Agent Smith is a lightweight, cross-platform agent that enables remote command execution through Rewst workflows. Each agent connects over MQTT to its command gateway - Azure IoT Hub by default, or any MQTT 3.1.1 broker you run (`"broker": "mqtt"`, sc-139471) - receives commands, executes them locally, and posts the results back over HTTPS - or, on your own broker with `mqtt_results_topic` set (sc-143991), publishes them to that topic at QoS 1 instead. It reports its version, health and running commands in IoT Hub's device twin, or as a retained message on your broker's `mqtt_reported_topic`, with its presence (and an MQTT last will) on `mqtt_status_topic` (sc-143992).
 
 ## Agent Architecture
 
@@ -32,7 +32,8 @@ Results ← HTTPS postback (or mqtt_results_topic) ← Agent Smith ← Command E
 2. **Message Reception**: Receives JSON commands on `devices/{device_id}/messages/devicebound/#` (IoT Hub) or `mqtt_command_topic` (default `agents/{device_id}/commands`)
 3. **Command Execution**: Runs commands using appropriate interpreter (PowerShell/Bash)
 4. **Result Posting**: Sends execution results back via HTTP webhook to Rewst platform, or publishes them to the generic broker's `mqtt_results_topic` as `{"post_id": ..., "result": ...}`, through the same retry and spool
-5. **Reconnection**: Automatic reconnection with exponential backoff on connection loss
+5. **State Reporting**: Keeps the device twin's reported properties current on IoT Hub; on a generic broker publishes the same document whole and retained to `mqtt_reported_topic`, and online/stopped/lost to `mqtt_status_topic` (the install writes the defaults `agents/{device_id}/reported` and `.../status` into `config.json`; an empty field is off)
+6. **Reconnection**: Automatic reconnection with exponential backoff on connection loss
 
 ## Client System Deployment
 
@@ -102,7 +103,7 @@ The agent uses a JSON configuration file (`config.json`, `0600`) containing, amo
 }
 ```
 
-`broker` selects the gateway: empty or `"azure_iot_hub"` uses `shared_access_key` and `azure_iot_hub_host`; `"mqtt"` uses `mqtt_broker_url`, `mqtt_username`/`mqtt_password` and/or `mqtt_client_cert_pem`/`mqtt_client_key_pem`, `mqtt_ca_pem` and `mqtt_command_topic` instead. The full list of keys - which the config endpoint supplies, which the install flags set, and which the device twin can change - is step 3 of the README's "Connecting Agent Smith to your workflow or server".
+`broker` selects the gateway: empty or `"azure_iot_hub"` uses `shared_access_key` and `azure_iot_hub_host`; `"mqtt"` uses `mqtt_broker_url`, `mqtt_username`/`mqtt_password` and/or `mqtt_client_cert_pem`/`mqtt_client_key_pem`, `mqtt_ca_pem` and `mqtt_command_topic` instead, and publishes to `mqtt_results_topic`, `mqtt_reported_topic` and `mqtt_status_topic` when they are set. The full list of keys - which the config endpoint supplies, which the install flags set, and which the device twin can change - is step 3 of the README's "Connecting Agent Smith to your workflow or server".
 
 ## System Information Collection
 

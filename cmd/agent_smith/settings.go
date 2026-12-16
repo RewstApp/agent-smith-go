@@ -788,7 +788,7 @@ func (svc *serviceContext) twinSettingsLoop(
 		rid := nextRID()
 		props := svc.reportedBase()
 		props.SettingsAck = unconfirmed
-		if err := svc.publishReported(client, props, rid); err != nil {
+		if err := svc.publishReported(ctx, client, props, rid); err != nil {
 			if ctx.Err() == nil {
 				logger.Warn(
 					"Failed to acknowledge runtime settings in the device twin; retrying",
@@ -898,11 +898,17 @@ func (svc *serviceContext) twinSettingsLoop(
 	}
 }
 
-// publishReported publishes reported properties under the request id rid:
-// through the test seam when one is set, otherwise to the hub. The fleet-health
-// reporter and the settings acknowledgements share it, so both publish the same
-// way.
+// publishReported publishes reported properties: through the test seam when
+// one is set, to a generic broker's mqtt_reported_topic (sc-143992), otherwise
+// to the hub's twin under the request id rid. The fleet-health reporter and
+// the settings acknowledgements share it, so both publish the same way.
+//
+// On a generic broker the message is retained and replaces the last one
+// whole, so props is every section the topic should keep; with the topic off
+// nothing is published and nothing has failed. ctx's end abandons the wait
+// for the broker's PUBACK.
 func (svc *serviceContext) publishReported(
+	ctx context.Context,
 	client mqtt.Client,
 	props mqtt.ReportedProperties,
 	rid string,
@@ -910,10 +916,12 @@ func (svc *serviceContext) publishReported(
 	if svc.publishHealth != nil {
 		return svc.publishHealth(client, props)
 	}
-	if client == nil {
-		// A generic broker has no device twin (sc-139471): nothing to
-		// publish to, and the health file is still written.
-		return nil
+	if live := svc.currentDevice(); live.GenericBroker() {
+		topic := live.ReportedTopic()
+		if topic == "" {
+			return nil
+		}
+		return mqtt.PublishState(client, topic, props, utils.MqttPublishTimeout, ctx.Done())
 	}
 	return mqtt.UpdateReportedPropertiesRID(client, props, rid, utils.MqttPublishTimeout)
 }
