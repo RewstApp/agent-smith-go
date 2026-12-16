@@ -83,6 +83,9 @@ type deviceState struct {
 	desired        map[string]json.RawMessage
 	desiredVersion int64
 	twinSubscriber *clientConn
+	// desiredSubscriber is the connection subscribed to the device's settings
+	// document in generic mode (sc-143995).
+	desiredSubscriber *clientConn
 }
 
 // clientConn is one accepted MQTT connection.
@@ -115,6 +118,21 @@ func (c *clientConn) publish(topic string, body []byte) error {
 	return c.write(pktPublish, 0, payload)
 }
 
+// publishQoS1 sends a QoS 1 PUBLISH of body on topic to the client under the
+// packet id pid; retained marks a retained message sent to a new subscription.
+func (c *clientConn) publishQoS1(topic string, pid uint16, retained bool, body []byte) error {
+	payload := make([]byte, 0, 4+len(topic)+len(body))
+	payload = append(payload, byte(len(topic)>>8), byte(len(topic)))
+	payload = append(payload, topic...)
+	payload = append(payload, byte(pid>>8), byte(pid))
+	payload = append(payload, body...)
+	flags := byte(0x02)
+	if retained {
+		flags |= 0x01
+	}
+	return c.write(pktPublish, flags, payload)
+}
+
 // postback is one result the engine received.
 type postback struct {
 	PostID     string          `json:"post_id"`
@@ -138,6 +156,9 @@ type hub struct {
 	genericUser     string
 	genericPassword string
 	genericTopic    string
+	// genericDesiredTopic is where that mode keeps a device's desired
+	// properties, as one retained document (sc-143995).
+	genericDesiredTopic string
 	// extraPostbackPath is a second prefix the engine takes postbacks on,
 	// beside Rewst's, for an agent installed with a postback_url template
 	// (sc-139472); empty serves Rewst's alone.
@@ -199,6 +220,8 @@ func newHub(postbackBase string, engineTimeout time.Duration) *hub {
 		retryAfter:        map[string]int{},
 		attemptsAt:        map[string][]time.Time{},
 		retained:          map[string]devicePublish{},
+
+		genericDesiredTopic: "agents/{device_id}/desired",
 	}
 }
 
@@ -222,6 +245,16 @@ func (h *hub) enqueue(deviceID string, payload json.RawMessage) *pendingMessage 
 	return m
 }
 
+// packetID is the next packet id for a message to the device, never 0. The
+// caller holds the hub's lock.
+func (d *deviceState) packetID() uint16 {
+	d.nextPacket++
+	if d.nextPacket == 0 {
+		d.nextPacket = 1
+	}
+	return d.nextPacket
+}
+
 // flushLocked publishes everything queued to the live subscriber, if any.
 func (h *hub) flushLocked(deviceID string, d *deviceState) {
 	if d.subscriber == nil {
@@ -230,11 +263,7 @@ func (h *hub) flushLocked(deviceID string, d *deviceState) {
 	for len(d.queue) > 0 {
 		m := d.queue[0]
 		d.queue = d.queue[1:]
-		d.nextPacket++
-		if d.nextPacket == 0 {
-			d.nextPacket = 1
-		}
-		pid := d.nextPacket
+		pid := d.packetID()
 		flags := byte(0x02) // QoS 1
 		if m.Attempts > 0 {
 			flags |= 0x08 // DUP
@@ -511,6 +540,11 @@ func (h *hub) twinGet(deviceID string, c *clientConn, rid string) error {
 // returns the new version and the whole desired document. The PATCH is
 // written after the hub's lock is released, so a slow client cannot stall the
 // rest of the fixture.
+//
+// A generic broker has no twin and no PATCH: there the whole document is kept
+// as the retained message on the device's desired topic and sent to the
+// device if it is subscribed, what mosquitto_pub -r of the document does
+// (sc-143995).
 func (h *hub) setDesired(
 	deviceID string,
 	patch map[string]json.RawMessage,
@@ -523,6 +557,27 @@ func (h *hub) setDesired(
 	mergePatch(d.desired, patch)
 	d.desiredVersion++
 	version, doc, listener := d.desiredVersion, desiredDocLocked(d), d.twinSubscriber
+	if h.genericPassword != "" {
+		topic := h.desiredTopic(deviceID)
+		data, err := json.Marshal(doc)
+		if err != nil {
+			h.mu.Unlock()
+			log.Printf("%s: failed to encode the desired document: %v", deviceID, err)
+			return version, doc
+		}
+		h.retained[topic] = devicePublish{
+			Topic: topic, QoS: 1, Retain: true, Payload: data, ReceivedAt: time.Now(),
+		}
+		subscriber, pid := d.desiredSubscriber, d.packetID()
+		h.mu.Unlock()
+		log.Printf("%s: desired document $version=%d retained on %s", deviceID, version, topic)
+		if subscriber != nil {
+			if err := subscriber.publishQoS1(topic, pid, false, data); err != nil {
+				log.Printf("%s: failed to deliver the desired document: %v", deviceID, err)
+			}
+		}
+		return version, doc
+	}
 	h.mu.Unlock()
 
 	if listener == nil {
@@ -585,6 +640,9 @@ func (h *hub) disconnected(deviceID string, c *clientConn) {
 	}
 	if d.twinSubscriber == c {
 		d.twinSubscriber = nil
+	}
+	if d.desiredSubscriber == c {
+		d.desiredSubscriber = nil
 	}
 	for pid, m := range d.inflight {
 		delete(d.inflight, pid)
@@ -655,6 +713,41 @@ func (h *hub) isCommandFilter(deviceID, filter string) bool {
 		return strings.HasPrefix(filter, "devices/")
 	}
 	return filter == h.commandTopic(deviceID)
+}
+
+// desiredTopic is the topic generic mode keeps deviceID's settings document on
+// (sc-143995). The caller holds h.mu.
+func (h *hub) desiredTopic(deviceID string) string {
+	return strings.ReplaceAll(h.genericDesiredTopic, "{device_id}", deviceID)
+}
+
+// isDesiredFilter reports whether a SUBSCRIBE filter is deviceID's settings
+// document, which only generic mode has.
+func (h *hub) isDesiredFilter(deviceID, filter string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.genericPassword != "" && filter == h.desiredTopic(deviceID)
+}
+
+// desiredSubscribed records c as subscribed to deviceID's settings document
+// and sends it the retained one, when there is one, as a broker does for a new
+// subscription (sc-143995).
+func (h *hub) desiredSubscribed(deviceID string, c *clientConn) {
+	h.mu.Lock()
+	d := h.device(deviceID)
+	d.desiredSubscriber = c
+	topic := h.desiredTopic(deviceID)
+	doc, ok := h.retained[topic]
+	pid := d.packetID()
+	h.mu.Unlock()
+	if !ok {
+		return
+	}
+	if err := c.publishQoS1(topic, pid, true, doc.Payload); err != nil {
+		log.Printf("%s: failed to deliver the retained desired document: %v", deviceID, err)
+		return
+	}
+	log.Printf("%s: retained desired document delivered on subscribe", deviceID)
 }
 
 // authorized checks a generic-mode CONNECT's login, counting a refusal
@@ -1026,7 +1119,9 @@ func (h *hub) handleDevice(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"device_id": id, "reported": h.twin(id)})
 	case "desired":
 		// POST a JSON object to merge into the desired properties (null removes
-		// a key) and deliver it as a PATCH; GET reads them (sc-129688).
+		// a key) and deliver it as a PATCH - in generic mode, to keep the whole
+		// document retained on the desired topic instead (sc-143995); GET reads
+		// them (sc-129688).
 		var patch map[string]json.RawMessage
 		if r.Method == http.MethodPost {
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil || patch == nil {

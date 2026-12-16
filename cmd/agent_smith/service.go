@@ -329,7 +329,7 @@ func (svc *serviceContext) Execute(
 	device.UpdateWindow = validUpdateWindow(device.UpdateWindow, logger)
 	device.PostbackURL = validPostbackURL(device.PostbackURL, logger)
 	device.MqttResultsTopic = validResultsTopic(device, logger)
-	device = validStateTopics(device, logger)
+	device = validTopics(device, logger)
 	device.ProxyURL = strings.TrimSpace(device.ProxyURL)
 	proxy, err := device.Proxy()
 	if err != nil {
@@ -356,6 +356,7 @@ func (svc *serviceContext) Execute(
 	svc.rootLogger = logger
 	svc.reconfigure = make(chan struct{}, 1)
 	svc.healthRetime = make(chan struct{}, 1)
+	svc.settingsAcked = make(chan struct{}, 1)
 
 	// Create the durable command journal so an inbound command is persisted
 	// before it is acknowledged to the broker. Without it, paho sent the QoS 1
@@ -834,9 +835,10 @@ func (svc *serviceContext) runCycle(
 	// mqtt_command_topic (sc-139471).
 	topic := device.CommandTopic()
 	// Only IoT Hub has a device twin and a SAS token; a generic broker's cycle
-	// skips the runtime settings and the token renewal, and its health
-	// reporter publishes to mqtt_reported_topic instead of the twin
-	// (sc-143992), which carries the version and channel too.
+	// skips the token renewal, its health reporter publishes to
+	// mqtt_reported_topic instead of the twin (sc-143992), which carries the
+	// version and channel too, and its runtime settings come from
+	// mqtt_desired_topic (sc-143995).
 	hasTwin := !device.GenericBroker()
 	qos := byte(1)
 	if device.MqttQos != nil {
@@ -1049,14 +1051,22 @@ func (svc *serviceContext) runCycle(
 	}
 	// Runtime settings from the device twin (sc-129688): subscribe to the
 	// desired properties, read the whole twin, and apply changes for the life
-	// of the cycle. Cycle-scoped and joined like the health reporter.
+	// of the cycle. Cycle-scoped and joined like the health reporter. A
+	// generic broker's agent takes them from the retained document on
+	// mqtt_desired_topic instead (sc-143995).
 	settingsDone := make(chan struct{})
-	if hasTwin {
+	switch {
+	case hasTwin:
 		utils.SafeGo(logger, func() {
 			defer close(settingsDone)
 			svc.twinSettingsLoop(cycleCtx, client, device, logger)
 		}, "scope", "twin_settings")
-	} else {
+	case device.DesiredTopic() != "":
+		utils.SafeGo(logger, func() {
+			defer close(settingsDone)
+			svc.desiredTopicLoop(cycleCtx, client, device, logger)
+		}, "scope", "desired_settings")
+	default:
 		close(settingsDone)
 	}
 	defer func() {
@@ -1112,7 +1122,8 @@ func (svc *serviceContext) runCycle(
 		_ = notifier.Notify("AgentStatus:Offline") // Best effort notification
 		return false, true, 0
 	case <-svc.reconfigure:
-		// A worker count or proxy_url from the device twin: end this cycle the
+		// A worker count or proxy_url from the device twin, or from a generic
+		// broker's settings document (sc-143995): end this cycle the
 		// way a SAS renewal does, so the next one starts its pool at the new
 		// size and connects through the proxy now in effect while this one's
 		// workers finish what they are running (sc-129688, sc-132991).

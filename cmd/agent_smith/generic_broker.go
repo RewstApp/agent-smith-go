@@ -10,12 +10,12 @@ import (
 
 // genericBrokerSkips names what only IoT Hub provides and device's
 // connection to a generic MQTT broker therefore goes without (sc-139471): the
-// token renewal and the runtime settings always, and the agent's state and
-// presence when their topics are off (sc-143992).
+// token renewal always, and the runtime settings (sc-143995) and the agent's
+// state and presence (sc-143992) when their topics are off.
 func genericBrokerSkips(device agent.Device) []string {
-	skips := []string{
-		"SAS token renewal",
-		"runtime settings from the twin's desired properties and their settings_ack",
+	skips := []string{"SAS token renewal"}
+	if device.DesiredTopic() == "" {
+		skips = append(skips, "runtime settings (mqtt_desired_topic is not set)")
 	}
 	if device.ReportedTopic() == "" {
 		skips = append(

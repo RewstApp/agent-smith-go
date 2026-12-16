@@ -2056,6 +2056,12 @@ jobs:
   # online, then offline from the last will when the password change severs the
   # connection, online again after the new login, and stopped after a clean
   # service stop.
+  #
+  # Its runtime settings come from the retained document on the default
+  # agents/{device_id}/desired (sc-143995): two valid keys and an invalid one
+  # are acknowledged in the retained state, the one the next document leaves
+  # out is cleared, and after a restart the same document is read again and
+  # changes nothing, with config.json holding its values.
   hermetic-generic-broker:
     permissions:
       contents: read
@@ -2094,6 +2100,7 @@ jobs:
             Connected to a generic MQTT broker; IoT Hub features are skipped
             topic=agents/${{ steps.setup.outputs.device_id }}/reported
             topic=agents/${{ steps.setup.outputs.device_id }}/status
+            topic=agents/${{ steps.setup.outputs.device_id }}/desired
 
       - name: Assert the retained state carries the agent version
         timeout-minutes: 5
@@ -2174,6 +2181,74 @@ jobs:
           PROPERTY: commands.in_flight.Count
           EXPECTED: "0"
           TIMEOUT_SECONDS: "120"
+
+      - name: Set runtime settings, one of them invalid, on the desired topic
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-set-desired
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          DESIRED: '{"logging_level": "debug", "command_timeout_seconds": 300, "worker_count": 0}'
+
+      - name: Assert the logging level was applied
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: settings_ack.logging_level.status
+          EXPECTED: applied
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the acknowledgement carries the command timeout in effect
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: settings_ack.command_timeout_seconds.value
+          EXPECTED: "300"
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the invalid worker count was rejected
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: settings_ack.worker_count.status
+          EXPECTED: rejected
+          TIMEOUT_SECONDS: "60"
+
+      - name: Leave the worker count out of the next document
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-set-desired
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          DESIRED: '{"worker_count": null}'
+
+      - name: Assert the missing worker count was cleared
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: settings_ack.worker_count.status
+          EXPECTED: cleared
+          TIMEOUT_SECONDS: "60"
 
       - name: Baseline "Subscribed to messages" before the password change
         id: bl_subscribed
@@ -2281,6 +2356,49 @@ jobs:
           PROPERTY: reason
           EXPECTED: stopped
           TIMEOUT_SECONDS: "60"
+
+      - name: Baseline the unchanged settings documents before the restart
+        id: bl_unchanged
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Read the settings document from the broker; no setting changed
+
+      - name: Start the agent again
+        timeout-minutes: 5
+        uses: ./.github/actions/start-service
+        with:
+          service: ${{ matrix.service }}
+
+      - name: Wait for the retained document to be read again without a change
+        timeout-minutes: 5
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Read the settings document from the broker; no setting changed
+          baseline_count: ${{ steps.bl_unchanged.outputs.count }}
+          max_attempts: "60"
+          interval_seconds: "2"
+
+      - name: Assert the config file kept the command timeout
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-config-value
+        env:
+          LOG_FILE: ${{ matrix.log_file }}
+          KEY: command_timeout_seconds
+          EXPECTED: "300"
+
+      - name: Assert the config file kept the logging level
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-config-value
+        env:
+          LOG_FILE: ${{ matrix.log_file }}
+          KEY: logging_level
+          EXPECTED: debug
 
       - name: Assert the broker password never reached the agent log
         timeout-minutes: 5

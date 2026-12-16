@@ -130,6 +130,11 @@ func main() {
 		"agents/{device_id}/commands",
 		"the command topic in generic mode; {device_id} is the client id",
 	)
+	genericDesiredTopic := flag.String(
+		"generic-desired-topic",
+		"agents/{device_id}/desired",
+		"the topic generic mode keeps a device's desired properties on, as one retained document",
+	)
 	postbackPath := flag.String(
 		"postback-path",
 		"/results/",
@@ -211,6 +216,7 @@ func main() {
 			log.Fatal("-generic-auth must be user:password")
 		}
 		h.genericUser, h.genericPassword, h.genericTopic = user, password, *genericTopic
+		h.genericDesiredTopic = *genericDesiredTopic
 		log.Printf("generic MQTT broker mode: user %q, command topic %q", user, *genericTopic)
 	}
 	broker = h
@@ -469,12 +475,15 @@ func serve(conn net.Conn, modeFile string) {
 			// grant lower, never higher), QoS 0 for the twin topics, as IoT Hub
 			// grants them.
 			suback := []byte{packetID[0], packetID[1]}
-			c2d, twinDesired := false, false
+			c2d, twinDesired, desired := false, false, false
 			for _, f := range filters {
 				switch {
 				case broker != nil && broker.isCommandFilter(client.clientID, f):
 					suback = append(suback, 0x01)
 					c2d = true
+				case broker != nil && broker.isDesiredFilter(client.clientID, f):
+					suback = append(suback, 0x01)
+					desired = true
 				case f == twinDesiredFilter:
 					suback = append(suback, 0x00)
 					twinDesired = true
@@ -496,6 +505,9 @@ func serve(conn net.Conn, modeFile string) {
 				}
 				if c2d {
 					broker.subscribed(client.clientID, client)
+				}
+				if desired {
+					broker.desiredSubscribed(client.clientID, client)
 				}
 			}
 

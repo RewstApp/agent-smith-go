@@ -28,7 +28,10 @@ import (
 // property on the agent's twin; the agent validates it with the same rules as
 // the matching CLI flag, applies it live where the component allows it and at
 // the next safe point where it does not, rewrites the config file so a restart
-// keeps it, and acknowledges every key under reported.settings_ack.
+// keeps it, and acknowledges every key under reported.settings_ack. A generic
+// broker's agent takes the same settings, through the same allow-list and
+// apply step, from a retained document on mqtt_desired_topic (sc-143995,
+// desired_topic.go); only the transport differs.
 
 // Acknowledgement statuses; see mqtt.SettingAck.
 const (
@@ -306,6 +309,11 @@ type liveSettings struct {
 	device  agent.Device
 	loaded  bool
 	version int64
+	// acks acknowledges the settings document a generic broker's
+	// mqtt_desired_topic holds (sc-143995); nil on IoT Hub, whose hub keeps
+	// the acknowledgements it was sent. Every reported document carries it, so
+	// it is replaced whole and never changed in place.
+	acks map[string]mqtt.SettingAck
 }
 
 // liveDeviceOr returns the settings in effect, or fallback before the service
@@ -328,11 +336,14 @@ func (svc *serviceContext) currentDevice() agent.Device {
 // ("v1.5.7", intentionally unlike the bare-number HTTP header and
 // AGENT_SMITH_VERSION variable - the twin has always carried the release tag
 // and Rewst-side consumers key on it; see version.Version / version.Number)
-// and the auto-update channel in effect (sc-129692).
+// and the auto-update channel in effect (sc-129692) - and, on a generic
+// broker, whose retained document each publish replaces whole, the settings
+// acknowledgements (sc-143995).
 func (svc *serviceContext) reportedBase() mqtt.ReportedProperties {
 	return mqtt.ReportedProperties{
 		AgentVersion:   version.Version,
 		ReleaseChannel: svc.currentDevice().ResolvedReleaseChannel(),
+		SettingsAck:    svc.settingsAcks(),
 	}
 }
 
@@ -352,32 +363,34 @@ func (svc *serviceContext) postbackBudget() (int, time.Duration) {
 	return svc.PostbackMaxAttempts, svc.PostbackBaseRetryBackoff
 }
 
+// parseDesired reads a desired document: its keys and its $version, 0 when it
+// has none.
+func parseDesired(payload []byte) (map[string]json.RawMessage, int64, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return nil, 0, fmt.Errorf("the desired properties are not a JSON object: %w", err)
+	}
+	if doc == nil {
+		return nil, 0, errors.New("the desired properties are not a JSON object: null")
+	}
+	var version int64
+	if raw, ok := doc["$version"]; ok {
+		if err := json.Unmarshal(raw, &version); err != nil {
+			return nil, 0, fmt.Errorf("the desired properties carry an invalid $version: %w", err)
+		}
+	}
+	return doc, version, nil
+}
+
 // readDesired validates a desired document against the settings in effect;
 // full marks a whole-twin GET answer rather than a PATCH. It returns nil when
 // the document is older than one already applied (a GET answer racing a
 // PATCH, or a redelivery). Nothing is applied here.
 func (svc *serviceContext) readDesired(payload []byte, full bool) (*desiredUpdate, error) {
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &doc); err != nil {
-		return nil, fmt.Errorf("the desired properties are not a JSON object: %w", err)
+	doc, version, err := parseDesired(payload)
+	if err != nil {
+		return nil, err
 	}
-	if doc == nil {
-		return nil, errors.New("the desired properties are not a JSON object: null")
-	}
-	var version int64
-	if raw, ok := doc["$version"]; ok {
-		if err := json.Unmarshal(raw, &version); err != nil {
-			return nil, fmt.Errorf("the desired properties carry an invalid $version: %w", err)
-		}
-	}
-	keys := make([]string, 0, len(doc))
-	for k := range doc {
-		if !strings.HasPrefix(k, "$") {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-
 	svc.settings.mu.RLock()
 	current, applied := svc.settings.device, svc.settings.version
 	svc.settings.mu.RUnlock()
@@ -391,6 +404,24 @@ func (svc *serviceContext) readDesired(payload []byte, full bool) (*desiredUpdat
 	if version != 0 && (version < applied || (!full && version == applied)) {
 		return nil, nil
 	}
+	return validateDesired(doc, version, current), nil
+}
+
+// validateDesired checks every key of a desired document against the
+// allow-list and its flag's rule, and works out what current becomes with the
+// valid ones set. Keys starting with $ are the document's own metadata.
+func validateDesired(
+	doc map[string]json.RawMessage,
+	version int64,
+	current agent.Device,
+) *desiredUpdate {
+	keys := make([]string, 0, len(doc))
+	for k := range doc {
+		if !strings.HasPrefix(k, "$") {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
 
 	update := &desiredUpdate{
 		version: version,
@@ -414,12 +445,7 @@ func (svc *serviceContext) readDesired(payload []byte, full bool) (*desiredUpdat
 			continue
 		}
 		if string(raw) == "null" {
-			update.acks[key] = mqtt.SettingAck{
-				Value:          setting.ackValue(update.device),
-				Status:         settingCleared,
-				DesiredVersion: version,
-				Detail:         "desired property removed; the value in effect is kept",
-			}
+			update.acks[key] = clearedAck(setting, update.device, version)
 			continue
 		}
 		value, err := setting.parse(raw)
@@ -442,17 +468,22 @@ func (svc *serviceContext) readDesired(payload []byte, full bool) (*desiredUpdat
 			DesiredVersion: version,
 		}
 	}
-	return update, nil
+	return update
 }
 
-// applyDesired reads a desired document and applies it: the new settings take
-// effect for everything that reads them live (logging, the per-command
-// timeout and output ceiling, the postback budget), the auto-updater is
-// started or stopped, a worker-count change ends the connection cycle at its
-// next safe point so the next cycle starts with the new pool (running
-// commands finish; none is killed), and the config file is rewritten so a
-// restart keeps the values. It returns the acknowledgements to report, nil
-// when there is nothing to report.
+// clearedAck acknowledges a desired property that was removed.
+func clearedAck(setting runtimeSetting, device agent.Device, version int64) mqtt.SettingAck {
+	return mqtt.SettingAck{
+		Value:          setting.ackValue(device),
+		Status:         settingCleared,
+		DesiredVersion: version,
+		Detail:         "desired property removed; the value in effect is kept",
+	}
+}
+
+// applyDesired reads a desired document from the device twin and applies it
+// (applyUpdate). It returns the acknowledgements to report, nil when there is
+// nothing to report.
 func (svc *serviceContext) applyDesired(
 	payload []byte,
 	full bool,
@@ -467,7 +498,22 @@ func (svc *serviceContext) applyDesired(
 		logger.Debug("Desired properties already applied; ignored")
 		return nil
 	}
+	return svc.applyUpdate(update, "the device twin", logger)
+}
 
+// applyUpdate applies a validated desired document; source names where it
+// came from in the log. The new settings take effect for everything that
+// reads them live (logging, the per-command timeout and output ceiling, the
+// postback budget), the auto-updater is started or stopped, a worker-count
+// change ends the connection cycle at its next safe point so the next cycle
+// starts with the new pool (running commands finish; none is killed), and the
+// config file is rewritten so a restart keeps the values. It returns the
+// acknowledgements to report.
+func (svc *serviceContext) applyUpdate(
+	update *desiredUpdate,
+	source string,
+	logger hclog.Logger,
+) map[string]mqtt.SettingAck {
 	svc.settings.mu.Lock()
 	svc.settings.device = update.device
 	svc.settings.version = max(svc.settings.version, update.version)
@@ -478,7 +524,7 @@ func (svc *serviceContext) applyDesired(
 	for key, ack := range update.acks {
 		if ack.Status == settingRejected {
 			logger.Warn(
-				"Rejected a runtime setting from the device twin; the value in effect is kept",
+				"Rejected a runtime setting from "+source+"; the value in effect is kept",
 				"setting", key,
 				"desired_version", update.version,
 				"error", ack.Detail,
@@ -550,7 +596,7 @@ func (svc *serviceContext) applyDesired(
 		svc.applyProxy(update.device.ProxyURL, logger)
 	}
 	logger.Info(
-		"Applied runtime settings from the device twin",
+		"Applied runtime settings from "+source,
 		"settings", changed,
 		"desired_version", update.version,
 	)

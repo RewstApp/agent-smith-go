@@ -43,12 +43,16 @@ func validateConfiguration(device agent.Device) error {
 	if err := device.ValidateResultsTopic(); err != nil {
 		return err
 	}
-	// The topics the agent keeps its state and presence on (sc-143992), by
-	// the same rules, and each a topic of its own.
+	// The topics the agent keeps its state and presence on (sc-143992) and
+	// reads its runtime settings from (sc-143995), by the same rules, and each
+	// a topic of its own.
 	if err := device.ValidateReportedTopic(); err != nil {
 		return err
 	}
 	if err := device.ValidateStatusTopic(); err != nil {
+		return err
+	}
+	if err := device.ValidateDesiredTopic(); err != nil {
 		return err
 	}
 	// IoT Hub's shared_access_key and azure_iot_hub_host, or a generic
@@ -107,16 +111,17 @@ func runConfig(params *configContext) error {
 	}
 
 	// A generic broker's agent keeps its state and its presence on two topics
-	// of its own unless the configuration names others (sc-143992). The
-	// defaults are written here, not assumed by the service: some brokers
-	// refuse a login or drop a connection whose last will or publish their
-	// access rules do not allow, so an installed agent must not start using
-	// the topics because it updated itself.
+	// of its own (sc-143992), and reads its runtime settings from a third
+	// (sc-143995), unless the configuration names others. The defaults are
+	// written here, not assumed by the service: some brokers refuse a login or
+	// drop a connection whose last will, publish or subscription their access
+	// rules do not allow, so an installed agent must not start using the
+	// topics because it updated itself.
 	var leftOut []error
-	response.Configuration, leftOut = response.Configuration.WithStateTopicDefaults()
+	response.Configuration, leftOut = response.Configuration.WithTopicDefaults()
 	for _, err := range leftOut {
 		logger.Warn(
-			"A default topic does not fit this configuration and is left off; set it to publish there",
+			"A default topic does not fit this configuration and is left off; set it to use one",
 			"reason",
 			err,
 		)

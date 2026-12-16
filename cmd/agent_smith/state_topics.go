@@ -11,12 +11,13 @@ import (
 	"github.com/hashicorp/go-hclog"
 )
 
-// validStateTopics returns device with a saved mqtt_reported_topic or
-// mqtt_status_topic that is not valid cleared - nothing is published there -
-// with one Error each (sc-143992). A valid one is named once, {device_id}
-// substituted. An empty one is off: the install fills the defaults in, so a
-// configuration saved before the fields existed keeps publishing nothing.
-func validStateTopics(device agent.Device, logger hclog.Logger) agent.Device {
+// validTopics returns device with a saved mqtt_reported_topic,
+// mqtt_status_topic (sc-143992) or mqtt_desired_topic (sc-143995) that is not
+// valid cleared - nothing is published there, or read from it - with one
+// Error each. A valid one is named once, {device_id} substituted. An empty
+// one is off: the install fills the defaults in, so a configuration saved
+// before the fields existed keeps using none of them.
+func validTopics(device agent.Device, logger hclog.Logger) agent.Device {
 	if err := device.ValidateReportedTopic(); err != nil {
 		logger.Error(
 			"Ignoring the configured mqtt_reported_topic; the agent's state is not published",
@@ -31,6 +32,14 @@ func validStateTopics(device agent.Device, logger hclog.Logger) agent.Device {
 		)
 		device.MqttStatusTopic = ""
 	}
+	if err := device.ValidateDesiredTopic(); err != nil {
+		logger.Error(
+			"Ignoring the configured mqtt_desired_topic; no runtime settings are read from the broker",
+			"error",
+			err,
+		)
+		device.MqttDesiredTopic = ""
+	}
 	if topic := device.ReportedTopic(); topic != "" {
 		logger.Info("The agent's state is published to the broker, retained",
 			"topic", topic, "qos", mqtt.StateQoS)
@@ -38,6 +47,10 @@ func validStateTopics(device agent.Device, logger hclog.Logger) agent.Device {
 	if topic := device.StatusTopic(); topic != "" {
 		logger.Info("The agent's presence is published to the broker, retained",
 			"topic", topic, "qos", mqtt.StateQoS)
+	}
+	if topic := device.DesiredTopic(); topic != "" {
+		logger.Info("Runtime settings are read from the broker",
+			"topic", topic, "qos", mqtt.DesiredQoS)
 	}
 	return device
 }

@@ -114,17 +114,19 @@ func TestValidateStateTopics(t *testing.T) {
 	}
 }
 
-func TestWithStateTopicDefaults(t *testing.T) {
-	got, left := genericDevice().WithStateTopicDefaults()
+func TestWithTopicDefaults(t *testing.T) {
+	got, left := genericDevice().WithTopicDefaults()
 	if got.MqttReportedTopic != DefaultMqttReportedTopic ||
-		got.MqttStatusTopic != DefaultMqttStatusTopic || len(left) != 0 {
-		t.Errorf("defaults %q, %q, left out %v", got.MqttReportedTopic, got.MqttStatusTopic, left)
+		got.MqttStatusTopic != DefaultMqttStatusTopic ||
+		got.MqttDesiredTopic != DefaultMqttDesiredTopic || len(left) != 0 {
+		t.Errorf("defaults %q, %q, %q, left out %v",
+			got.MqttReportedTopic, got.MqttStatusTopic, got.MqttDesiredTopic, left)
 	}
 
 	named := genericDevice()
-	named.MqttReportedTopic, named.MqttStatusTopic = "x/r", "x/s"
-	if got, left = named.WithStateTopicDefaults(); got.MqttReportedTopic != "x/r" ||
-		got.MqttStatusTopic != "x/s" || len(left) != 0 {
+	named.MqttReportedTopic, named.MqttStatusTopic, named.MqttDesiredTopic = "x/r", "x/s", "x/d"
+	if got, left = named.WithTopicDefaults(); got.MqttReportedTopic != "x/r" ||
+		got.MqttStatusTopic != "x/s" || got.MqttDesiredTopic != "x/d" || len(left) != 0 {
 		t.Errorf("configured topics were replaced: %+v %v", got, left)
 	}
 
@@ -132,24 +134,93 @@ func TestWithStateTopicDefaults(t *testing.T) {
 	// fields existed, and still does: without them.
 	wide := genericDevice()
 	wide.MqttCommandTopic = "agents/{device_id}/#"
-	if got, left = wide.WithStateTopicDefaults(); got.MqttReportedTopic != "" ||
-		got.MqttStatusTopic != "" || len(left) != 2 {
-		t.Errorf("colliding defaults kept: %q, %q, left out %v",
-			got.MqttReportedTopic, got.MqttStatusTopic, left)
+	if got, left = wide.WithTopicDefaults(); got.MqttReportedTopic != "" ||
+		got.MqttStatusTopic != "" || got.MqttDesiredTopic != "" || len(left) != 3 {
+		t.Errorf("colliding defaults kept: %q, %q, %q, left out %v",
+			got.MqttReportedTopic, got.MqttStatusTopic, got.MqttDesiredTopic, left)
 	}
 
 	// The status topic was given the reported topic's default.
 	taken := genericDevice()
 	taken.MqttStatusTopic = DefaultMqttReportedTopic
-	if got, left = taken.WithStateTopicDefaults(); got.MqttReportedTopic != "" ||
+	if got, left = taken.WithTopicDefaults(); got.MqttReportedTopic != "" ||
 		got.MqttStatusTopic != DefaultMqttReportedTopic || len(left) != 1 {
 		t.Errorf("a default took a configured topic: %q, %q, left out %v",
 			got.MqttReportedTopic, got.MqttStatusTopic, left)
 	}
 
+	// Results already go where the settings would be read from.
+	results := genericDevice()
+	results.MqttResultsTopic = DefaultMqttDesiredTopic
+	if got, left = results.WithTopicDefaults(); got.MqttReportedTopic == "" ||
+		got.MqttDesiredTopic != "" || len(left) != 1 {
+		t.Errorf("the settings default took the results topic: %q, left out %v",
+			got.MqttDesiredTopic, left)
+	}
+
 	hub := Device{DeviceId: "d", SharedAccessKey: "k", AzureIotHubHost: "h"}
-	if got, left = hub.WithStateTopicDefaults(); got.MqttReportedTopic != "" ||
-		got.MqttStatusTopic != "" || len(left) != 0 {
+	if got, left = hub.WithTopicDefaults(); got.MqttReportedTopic != "" ||
+		got.MqttStatusTopic != "" || got.MqttDesiredTopic != "" || len(left) != 0 {
 		t.Errorf("IoT Hub was given state topics: %+v %v", got, left)
+	}
+}
+
+// mqtt_desired_topic (sc-143995) is one topic, the agent's own, that it
+// neither takes commands from nor publishes to.
+func TestValidateDesiredTopic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Device)
+		want   string
+	}{
+		{"unset", func(*Device) {}, ""},
+		{"the default beside the others", func(d *Device) {
+			*d, _ = d.WithTopicDefaults()
+			d.MqttResultsTopic = "agents/{device_id}/results"
+		}, ""},
+		{"on IoT Hub", func(d *Device) {
+			d.Broker, d.MqttDesiredTopic = "", "a/d"
+		}, `mqtt_desired_topic needs broker "mqtt": with Azure IoT Hub the device twin carries the runtime settings`},
+		{"every device's settings", func(d *Device) {
+			d.MqttDesiredTopic = "agents/+/desired"
+		}, "holds a wildcard (+ or #); the settings document is published to one topic"},
+		{"a topic the command subscription receives", func(d *Device) {
+			d.MqttCommandTopic, d.MqttDesiredTopic = "agents/{device_id}/+", DefaultMqttDesiredTopic
+		}, "the agent would read its own settings as commands"},
+		{"the results topic", func(d *Device) {
+			d.MqttResultsTopic, d.MqttDesiredTopic = "a/x", "a/x"
+		}, "mqtt_desired_topic and mqtt_results_topic are both"},
+		{"the reported topic", func(d *Device) {
+			d.MqttReportedTopic, d.MqttDesiredTopic = "a/x", "a/x"
+		}, "mqtt_desired_topic and mqtt_reported_topic are both"},
+		{"the status topic", func(d *Device) {
+			d.MqttStatusTopic, d.MqttDesiredTopic = "a/x", "a/x"
+		}, "mqtt_desired_topic and mqtt_status_topic are both"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := genericDevice()
+			tc.change(&d)
+			err := d.ValidateDesiredTopic()
+			if tc.want == "" && err != nil {
+				t.Errorf("refused: %v", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("%v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+
+	d := genericDevice()
+	d.DeviceId = "web-01"
+	if d.DesiredTopic() != "" {
+		t.Errorf("an unset topic must be off, got %q", d.DesiredTopic())
+	}
+	d.MqttDesiredTopic = DefaultMqttDesiredTopic
+	if got := d.DesiredTopic(); got != "agents/web-01/desired" {
+		t.Errorf("desired topic %q", got)
+	}
+	d.Broker = ""
+	if d.DesiredTopic() != "" {
+		t.Error("IoT Hub has the device twin; it has no desired topic")
 	}
 }

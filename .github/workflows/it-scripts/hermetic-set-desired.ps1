@@ -2,7 +2,10 @@
 # POST DESIRED (a JSON object; null removes a key) to
 # /_control/devices/{id}/desired. The broker merges it, bumps $version and
 # delivers it to the agent as a desired-properties PATCH when the agent is
-# listening; otherwise the agent reads it with its next twin GET.
+# listening; otherwise the agent reads it with its next twin GET. Playing a
+# generic broker it keeps the whole merged document retained on the device's
+# desired topic instead (sc-143995), so a key set to null is one the next
+# document leaves out.
 # Env: ENGINE_URL, DEVICE_ID, DESIRED.
 try {
   $null = $env:DESIRED | ConvertFrom-Json -ErrorAction Stop
