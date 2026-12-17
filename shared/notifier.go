@@ -42,6 +42,10 @@ var NotifyTimeout = 10 * time.Second
 // hang again.
 var ErrNotifyTimeout = errors.New("notification plugin: RPC call timed out waiting for response")
 
+// errNoImpl is returned by NotifierRPCServer.Notify when the plugin was served
+// without an implementation. The host receives it as an rpc.ServerError.
+var errNoImpl = errors.New("notification plugin: no Notifier implementation to call")
+
 // Notifier is the interface exposed to the host.
 type Notifier interface {
 	Notify(message string) error
@@ -73,7 +77,13 @@ type NotifierRPCServer struct {
 	Impl Notifier
 }
 
+// Notify returns errNoImpl rather than dereferencing a nil Impl: net/rpc does not
+// recover a panic in a service method, so that would crash the plugin process.
 func (s *NotifierRPCServer) Notify(args NotifyArgs, reply *EmptyReply) error {
+	if s.Impl == nil {
+		return errNoImpl
+	}
+
 	return s.Impl.Notify(args.Message)
 }
 

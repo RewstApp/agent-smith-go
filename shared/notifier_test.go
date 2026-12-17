@@ -394,23 +394,18 @@ func TestNotifierPlugin_WithNilImpl(t *testing.T) {
 	}
 }
 
-// TestNotifierRPCServer_Notify_WithNilImpl tests RPC server with nil implementation
+// TestNotifierRPCServer_Notify_WithNilImpl verifies a nil implementation is
+// reported as an error. It must not go back to recovering from the nil
+// dereference: on Windows that fault can crash the test process (golang/go#81238).
 func TestNotifierRPCServer_Notify_WithNilImpl(t *testing.T) {
 	server := &NotifierRPCServer{Impl: nil}
 
 	args := NotifyArgs{Message: "test"}
 	reply := &EmptyReply{}
 
-	// This should panic - testing the behavior
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("expected panic when Impl is nil")
-		}
-	}()
-
 	err := server.Notify(args, reply)
-	if err != nil {
-		t.Errorf("expected no error, got %v", err)
+	if !errors.Is(err, errNoImpl) {
+		t.Errorf("expected error %v, got %v", errNoImpl, err)
 	}
 }
 
