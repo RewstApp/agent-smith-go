@@ -393,6 +393,78 @@ func TestFixture_OfflineDropsRefusesThenReadmits(t *testing.T) {
 	}
 }
 
+// A refused command subscription (sc-149475) drops the device and answers its
+// next SUBSCRIBE with 0x80. paho completes that token without an error, which
+// is what the agent has to see through, and nothing is delivered until the
+// subscription is granted again.
+func TestFixture_RefusedCommandSubscription(t *testing.T) {
+	brokerAddr, engineURL, _, clientTLS, h := startFixture(t)
+	const device = "refused-device"
+	const topic = "devices/" + device + "/messages/devicebound/#"
+	client := connectDevice(t, brokerAddr, device, clientTLS, func(mqtt.Client, mqtt.Message) {})
+
+	control := func(query string) int {
+		t.Helper()
+		resp, err := http.Post(
+			engineURL+"/_control/devices/"+device+"/refuse-commands"+query, "", nil,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := control("?refuse=perhaps"); code != http.StatusBadRequest {
+		t.Errorf("a malformed control answered %d", code)
+	}
+	if code := control("?refuse=true"); code != http.StatusOK {
+		t.Fatalf("refusing answered %d", code)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for client.IsConnectionOpen() && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond) // sleep-ok: poll interval
+	}
+	if client.IsConnectionOpen() {
+		t.Fatal("the live connection survived the refusal")
+	}
+
+	h.enqueue(device, json.RawMessage(`{"post_id":"p1"}`))
+	received := make(chan mqtt.Message, 1)
+	retry := mqtt.NewClient(mqtt.NewClientOptions().AddBroker("tls://" + brokerAddr).
+		SetClientID(device).SetTLSConfig(clientTLS).SetAutoReconnect(false).
+		SetConnectTimeout(5 * time.Second))
+	if tok := retry.Connect(); !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+		t.Fatalf("connect: %v", tok.Error())
+	}
+	defer retry.Disconnect(100)
+	subscribe := func() byte {
+		t.Helper()
+		tok := retry.Subscribe(topic, 1, func(_ mqtt.Client, m mqtt.Message) { received <- m })
+		if !tok.WaitTimeout(5*time.Second) || tok.Error() != nil {
+			t.Fatalf("subscribe: %v", tok.Error())
+		}
+		return tok.(*mqtt.SubscribeToken).Result()[topic]
+	}
+	if code := subscribe(); code != 0x80 {
+		t.Errorf("the refused subscription returned %#x, want 0x80", code)
+	}
+	if snap := h.snapshot(device); snap.SubscribeRefusals != 1 || snap.Queued != 1 {
+		t.Errorf("snapshot after the refusal = %+v", snap)
+	}
+
+	if code := control("?refuse=false"); code != http.StatusOK || !retry.IsConnectionOpen() {
+		t.Errorf("granting answered %d, connected %t", code, retry.IsConnectionOpen())
+	}
+	if code := subscribe(); code != 1 {
+		t.Errorf("the granted subscription returned %#x, want QoS 1", code)
+	}
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Error("the queued command never arrived once the subscription was granted")
+	}
+}
+
 // A PUBACK the broker is told to lose leaves the message in flight, so the
 // disconnect requeues it and the next subscriber receives it again with DUP -
 // the lost-acknowledgement redelivery the command journal de-duplicates by

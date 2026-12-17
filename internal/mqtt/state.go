@@ -10,14 +10,22 @@ import (
 // generic broker (sc-143992), the last will's too.
 const StateQoS byte = 1
 
-// StoppedReason is the presence's reason after a clean service stop.
-const StoppedReason = "stopped"
+// The presence's reason while the agent is offline; the last will has none.
+const (
+	// StoppedReason follows a clean service stop.
+	StoppedReason = "stopped"
+	// SubscriptionRefusedReason says the agent is running and connected but
+	// the broker refused its command subscription, so no command can reach
+	// it (sc-149475).
+	SubscriptionRefusedReason = "subscription_refused"
+)
 
 // Presence is the message the agent keeps, retained, on a generic broker's
-// mqtt_status_topic (sc-143992), one of three:
+// mqtt_status_topic (sc-143992), one of four:
 //
 //	{"online":true,"since":"<RFC 3339>","agent_version":"v1.15.0"}  after each subscribe
 //	{"online":false,"reason":"stopped"}                             a clean service stop
+//	{"online":false,"reason":"subscription_refused"}                a refused command subscription
 //	{"online":false}                                                the last will
 //
 // The broker publishes the last will itself when the connection ends without

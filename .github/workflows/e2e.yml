@@ -2434,6 +2434,10 @@ jobs:
   # and the stand-in engine receives no postback. Then the device is taken
   # off the broker while a command runs: its result finds no connection, is
   # spooled, and the flush publishes it once the device is back.
+  #
+  # Last, the broker refuses the command subscription (sc-149475): the agent
+  # says so in its log and in its retained presence, keeps trying, never
+  # claims to be subscribed, and runs a command once the broker grants it.
   hermetic-results-topic:
     permissions:
       contents: read
@@ -2606,6 +2610,108 @@ jobs:
           patterns: |
             Postback spool flushed: delivered=1
             Result published: post_id=results-spooled-1 topic=hermetic/${{ steps.setup.outputs.device_id }}/results
+
+      - name: Baseline "Subscribed to messages" before the refusal
+        id: bl_refused
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Subscribed to messages"
+
+      - name: Make the broker refuse the command subscription
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-refuse-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          REFUSE: "true"
+
+      - name: Assert the agent tried again after a refusal
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-device-snapshot
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          MIN_SUBSCRIBE_REFUSALS: "2"
+          TIMEOUT_SECONDS: "120"
+
+      - name: Assert the retained presence says why no command can arrive
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/status
+          PROPERTY: reason
+          EXPECTED: subscription_refused
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert the agent logged the refusal
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-contains
+        with:
+          log_file: ${{ matrix.log_file }}
+          patterns: |
+            Failed to subscribe: topic=hermetic/${{ steps.setup.outputs.device_id }}/commands error="the broker refused the subscription; check its access rules"
+
+      - name: Assert the agent did not claim to be subscribed
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-missing
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Subscribed to messages
+          baseline_count: ${{ steps.bl_refused.outputs.count }}
+
+      - name: Make the broker grant the command subscription again
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-refuse-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          REFUSE: "false"
+
+      - name: Assert the retained presence says online again
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/status
+          PROPERTY: online
+          EXPECTED: "True"
+          TIMEOUT_SECONDS: "120"
+
+      - name: Run a command once the subscription is granted
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          COUNT: "1"
+          SCENARIO: quick
+          POST_ID_PREFIX: results-granted
+
+      - name: Assert its result arrived on the topic
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-results-topic
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: hermetic/${{ steps.setup.outputs.device_id }}/results
+          POST_ID: results-granted-1
+          OUTPUT_CONTAINS: ok
+          TIMEOUT_SECONDS: "120"
 
       - name: Dump agent log on failure
         if: failure()

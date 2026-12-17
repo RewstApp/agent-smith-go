@@ -29,6 +29,7 @@ type edgeStub struct {
 	mu        sync.Mutex
 	scripts   []map[string]any
 	loseCalls []string
+	refusals  []string
 	responses map[string]any
 	snapshot  map[string]any
 	srv       *httptest.Server
@@ -63,6 +64,15 @@ func newEdgeStub(t *testing.T) *edgeStub {
 			s.loseCalls = append(s.loseCalls, r.URL.Path)
 			s.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"lose_next_puback": true})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/refuse-commands") {
+			s.mu.Lock()
+			s.refusals = append(s.refusals, r.Method+" "+r.URL.RequestURI())
+			s.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"refuse": r.URL.Query().Get("refuse") == "true", "dropped": 1,
+			})
 			return
 		}
 		s.mu.Lock()
@@ -188,6 +198,21 @@ func TestLoseNextPuback_PostsTheDeviceControl(t *testing.T) {
 	}
 }
 
+func TestRefuseCommands_PostsTheDeviceControl(t *testing.T) {
+	s := newEdgeStub(t)
+	code, out := run(t, "hermetic-refuse-commands.ps1",
+		"ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-9", "REFUSE=true")
+	if code != 0 || !strings.Contains(out, "refused: True; 1 connection(s) dropped") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	s.mu.Lock()
+	calls := append([]string(nil), s.refusals...)
+	s.mu.Unlock()
+	if len(calls) != 1 || calls[0] != "POST /_control/devices/dev-9/refuse-commands?refuse=true" {
+		t.Errorf("control calls %v", calls)
+	}
+}
+
 func TestAssertDeviceSnapshot_ChecksEveryGivenField(t *testing.T) {
 	s := newEdgeStub(t)
 	s.serve(nil, map[string]any{
@@ -214,6 +239,11 @@ func TestAssertDeviceSnapshot_ChecksEveryGivenField(t *testing.T) {
 		"ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-9", "DELIVERED=1", "TIMEOUT_SECONDS=3")
 	if code == 0 || !strings.Contains(out, "delivered=0, expected 1") {
 		t.Errorf("a wrong delivered count passed (exit %d):\n%s", code, out)
+	}
+	code, out = run(t, "hermetic-assert-device-snapshot.ps1",
+		"ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-9", "MIN_SUBSCRIBE_REFUSALS=2", "TIMEOUT_SECONDS=3")
+	if code == 0 || !strings.Contains(out, "subscribe_refusals=, expected at least 2") {
+		t.Errorf("no refusals passed MIN_SUBSCRIBE_REFUSALS=2 (exit %d):\n%s", code, out)
 	}
 }
 

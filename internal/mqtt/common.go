@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -74,6 +75,38 @@ func WaitToken(token Token, timeout time.Duration, interrupt <-chan struct{}) To
 	case <-timer.C:
 		return TokenTimedOut
 	}
+}
+
+// subackFailure is the SUBACK return code for a subscription the broker
+// refused (MQTT 3.1.1 section 3.9.3).
+const subackFailure byte = 0x80
+
+// ErrSubscriptionRefused is SubscribeError's answer for a subscription the
+// broker refused.
+var ErrSubscriptionRefused = errors.New(
+	"the broker refused the subscription; check its access rules",
+)
+
+// SubscribeError says whether a completed Subscribe failed (sc-149475). A
+// refusal is not in token.Error: paho completes the token without an error
+// and leaves the return code in its result, so a caller that reads only the
+// error takes a refused subscription for a working one. Every return code
+// counts, not the one under the topic asked for, because paho files a
+// "$share/group/topic" under "topic".
+func SubscribeError(token Token) error {
+	if err := token.Error(); err != nil {
+		return err
+	}
+	granted, ok := token.(interface{ Result() map[string]byte })
+	if !ok {
+		return nil
+	}
+	for _, code := range granted.Result() {
+		if code == subackFailure {
+			return ErrSubscriptionRefused
+		}
+	}
+	return nil
 }
 
 // NewClientOptions builds the client options for device. proxy is the outbound
