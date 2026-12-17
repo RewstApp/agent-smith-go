@@ -67,6 +67,7 @@ func TestDetectMode(t *testing.T) {
 		{"diagnostic", []string{"--diagnostic"}, "diagnostic", true},
 		{"uninstall", []string{"--org-id", "x", "--uninstall"}, "uninstall", true},
 		{"config", []string{"--config-url", "https://x"}, "config", true},
+		{"config from a document", []string{"--config-json", "-"}, "config", true},
 		{"service", []string{"--config-file", "/etc/x"}, "service", true},
 		{"update", []string{"--update"}, "update", true},
 		{"qos value form", []string{"--config-url=https://x"}, "config", true},

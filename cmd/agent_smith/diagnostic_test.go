@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,6 +29,8 @@ import (
 type mockTLSDialer struct {
 	result bool
 	calls  []string // records "host:port" for each Dial call
+	// roots records what each Dial, DialViaProxy and Head was told to trust.
+	roots []*x509.CertPool
 	// direct and viaProxy, when set, answer per port and for the proxy.
 	direct   map[string]bool
 	viaProxy *bool
@@ -39,7 +42,8 @@ type mockTLSDialer struct {
 	brokerErr error
 }
 
-func (m *mockTLSDialer) Dial(host, port string) bool {
+func (m *mockTLSDialer) Dial(host, port string, roots *x509.CertPool) bool {
+	m.roots = append(m.roots, roots)
 	m.calls = append(m.calls, host+":"+port)
 	if m.direct != nil {
 		return m.direct[port]
@@ -47,7 +51,12 @@ func (m *mockTLSDialer) Dial(host, port string) bool {
 	return m.result
 }
 
-func (m *mockTLSDialer) DialViaProxy(proxy *url.URL, host, port string) bool {
+func (m *mockTLSDialer) DialViaProxy(
+	proxy *url.URL,
+	host, port string,
+	roots *x509.CertPool,
+) bool {
+	m.roots = append(m.roots, roots)
 	m.calls = append(m.calls, "via "+proxy.Redacted()+" "+host+":"+port)
 	if m.viaProxy != nil {
 		return *m.viaProxy
@@ -64,7 +73,12 @@ func (m *mockTLSDialer) DialBroker(broker *url.URL, _ *tls.Config, proxy *url.UR
 	return m.brokerErr
 }
 
-func (m *mockTLSDialer) Head(proxy *url.URL, rawURL string) (int, error) {
+func (m *mockTLSDialer) Head(
+	proxy *url.URL,
+	rawURL string,
+	roots *x509.CertPool,
+) (int, error) {
+	m.roots = append(m.roots, roots)
 	call := "HEAD " + rawURL
 	if proxy != nil {
 		call = "HEAD via " + proxy.Redacted() + " " + rawURL
@@ -740,11 +754,11 @@ func TestHeadRequest(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	status, err := headRequest(nil, server.URL+"/webhooks/custom/action/diagnostic")
+	status, err := headRequest(nil, server.URL+"/webhooks/custom/action/diagnostic", nil)
 	if err != nil || status != 405 || method != http.MethodHead {
 		t.Errorf("direct: %d %v (method %q)", status, err, method)
 	}
-	if status, err := headRequest(nil, server.URL+"/redirect"); err != nil || status != 302 {
+	if status, err := headRequest(nil, server.URL+"/redirect", nil); err != nil || status != 302 {
 		t.Errorf("redirect: %d %v", status, err)
 	}
 
@@ -755,14 +769,14 @@ func TestHeadRequest(t *testing.T) {
 	}))
 	defer proxy.Close()
 	proxyURL, _ := url.Parse(proxy.URL)
-	if status, err := headRequest(proxyURL, server.URL+"/x"); err != nil || status != 407 ||
+	if status, err := headRequest(proxyURL, server.URL+"/x", nil); err != nil || status != 407 ||
 		proxyHits != 1 {
 		t.Errorf("via proxy: %d %v (proxy hits %d)", status, err, proxyHits)
 	}
 
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close()
-	if _, err := headRequest(nil, closed.URL); err == nil {
+	if _, err := headRequest(nil, closed.URL, nil); err == nil {
 		t.Error("a closed server did not fail the HEAD")
 	}
 }
@@ -779,7 +793,7 @@ func clearProxyEnv(t *testing.T) {
 }
 
 func TestTestTLSConnection_InvalidHost(t *testing.T) {
-	if testTLSConnection("127.0.0.1", "19999") {
+	if testTLSConnection("127.0.0.1", "19999", nil) {
 		t.Error("expected false for unreachable host, got true")
 	}
 }

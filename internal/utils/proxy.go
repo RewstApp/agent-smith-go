@@ -1,12 +1,15 @@
 package utils
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"golang.org/x/net/http/httpproxy"
 )
@@ -88,6 +91,58 @@ func ProxyTransport(fn ProxyFunc) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = fn
 	return t
+}
+
+// ProxyTransportWithRoots is ProxyTransport with the server each request is
+// for verified against roots instead of the system trust store; with nil
+// roots it is ProxyTransport (sc-143993).
+//
+// The roots are not used for a proxy. An http.Transport verifies an https://
+// proxy with the same TLSClientConfig as the server behind it, so a CA named
+// for one server would vouch for the proxy as well. A request that goes
+// through such a proxy therefore takes a second transport, whose connection
+// to the proxy is verified against the system store alone, as DialTunnel's is.
+func ProxyTransportWithRoots(fn ProxyFunc, roots *x509.CertPool) http.RoundTripper {
+	direct := ProxyTransport(fn)
+	if roots == nil {
+		return direct
+	}
+	if direct.TLSClientConfig == nil {
+		direct.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	direct.TLSClientConfig.RootCAs = roots
+
+	// With a proxy, the transport calls DialTLSContext for the proxy and
+	// TLSClientConfig for the server inside the tunnel.
+	viaTLSProxy := direct.Clone()
+	viaTLSProxy.DialTLSContext = (&tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second},
+		Config:    &tls.Config{MinVersion: tls.VersionTLS12},
+	}).DialContext
+	return &rootsTransport{proxy: fn, direct: direct, viaTLSProxy: viaTLSProxy}
+}
+
+// rootsTransport is ProxyTransportWithRoots: viaTLSProxy carries the requests
+// that go through an https:// proxy, direct every other one.
+type rootsTransport struct {
+	proxy       ProxyFunc
+	direct      *http.Transport
+	viaTLSProxy *http.Transport
+}
+
+func (t *rootsTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// The chosen transport asks for the proxy again, and reports the error
+	// when there is one.
+	if proxy, err := t.proxy(req); err == nil && proxy != nil && proxy.Scheme == "https" {
+		return t.viaTLSProxy.RoundTrip(req)
+	}
+	return t.direct.RoundTrip(req)
+}
+
+// CloseIdleConnections is what http.Client.CloseIdleConnections calls.
+func (t *rootsTransport) CloseIdleConnections() {
+	t.direct.CloseIdleConnections()
+	t.viaTLSProxy.CloseIdleConnections()
 }
 
 // RedactURL renders raw with its credentials masked, for logs and the

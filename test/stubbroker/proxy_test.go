@@ -22,7 +22,7 @@ import (
 // carried; the direct-MQTT switch refuses the TLS listener.
 func TestFixture_MQTTOverWebSocketThroughTheProxy(t *testing.T) {
 	_, engineURL, _, _, _ := startFixture(t)
-	tlsConfig, caPEM, err := newTLSConfig("127.0.0.1")
+	tlsConfig, caPEM, err := newTLSConfig("127.0.0.1", brokerCAName)
 	if err != nil {
 		t.Fatal(err)
 	}

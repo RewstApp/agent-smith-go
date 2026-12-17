@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,16 +40,20 @@ func dprintln(a ...any)               { _, _ = fmt.Fprintln(diagOut, a...) }
 func dprint(a ...any)                 { _, _ = fmt.Fprint(diagOut, a...) }
 
 // tlsDialer abstracts TLS connectivity checks so tests can inject fakes.
+//
+// Dial, DialViaProxy and Head verify the server against roots, nil for the
+// system trust store alone: the postback's, with postback_ca_pem in it, for
+// the engine checks, and nil for IoT Hub's (sc-143993).
 type tlsDialer interface {
-	Dial(host, port string) bool
+	Dial(host, port string, roots *x509.CertPool) bool
 	// DialViaProxy opens a TLS connection to host:port through an HTTP proxy
 	// with CONNECT, the way the agent's WebSocket transport does (sc-129691).
-	DialViaProxy(proxy *url.URL, host, port string) bool
+	DialViaProxy(proxy *url.URL, host, port string, roots *x509.CertPool) bool
 	// Head sends an HTTPS HEAD to rawURL, through proxy when it is not nil,
 	// the way the postback client would, and returns the status the server
 	// answered with. An error is a transport failure: any answer, a 4xx
 	// included, proves the path is open (sc-132998).
-	Head(proxy *url.URL, rawURL string) (int, error)
+	Head(proxy *url.URL, rawURL string, roots *x509.CertPool) (int, error)
 	// DialBroker opens the connection a generic MQTT broker's URL names, the
 	// way the agent does (sc-139471), and says why it failed.
 	DialBroker(broker *url.URL, cfg *tls.Config, proxy *url.URL) error
@@ -56,16 +61,24 @@ type tlsDialer interface {
 
 type defaultTLSDialer struct{}
 
-func (d *defaultTLSDialer) Dial(host, port string) bool {
-	return testTLSConnection(host, port)
+func (d *defaultTLSDialer) Dial(host, port string, roots *x509.CertPool) bool {
+	return testTLSConnection(host, port, roots)
 }
 
-func (d *defaultTLSDialer) DialViaProxy(proxy *url.URL, host, port string) bool {
-	return testTLSConnectionViaProxy(proxy, host, port)
+func (d *defaultTLSDialer) DialViaProxy(
+	proxy *url.URL,
+	host, port string,
+	roots *x509.CertPool,
+) bool {
+	return testTLSConnectionViaProxy(proxy, host, port, roots)
 }
 
-func (d *defaultTLSDialer) Head(proxy *url.URL, rawURL string) (int, error) {
-	return headRequest(proxy, rawURL)
+func (d *defaultTLSDialer) Head(
+	proxy *url.URL,
+	rawURL string,
+	roots *x509.CertPool,
+) (int, error) {
+	return headRequest(proxy, rawURL, roots)
 }
 
 func (d *defaultTLSDialer) DialBroker(broker *url.URL, cfg *tls.Config, proxy *url.URL) error {
@@ -634,16 +647,16 @@ func checkConnectivity(device agent.Device, dialer tlsDialer) connectivityResult
 	}
 
 	dprintf("    Testing MQTT (TLS port 8883, direct)... ")
-	r.direct8883 = dialer.Dial(host, "8883")
+	r.direct8883 = dialer.Dial(host, "8883", nil)
 	dprintln(okOrFailed(r.direct8883))
 	dprintf("    Testing WebSocket (port 443, direct)... ")
-	r.direct443 = dialer.Dial(host, "443")
+	r.direct443 = dialer.Dial(host, "443", nil)
 	dprintln(okOrFailed(r.direct443))
 	if r.proxy != nil {
 		dprintf("    Testing WebSocket (port 443) through %s... ",
 			utils.DescribeProxy(r.proxy),
 		)
-		r.proxied443 = dialer.DialViaProxy(r.proxy, host, "443")
+		r.proxied443 = dialer.DialViaProxy(r.proxy, host, "443", nil)
 		dprintln(okOrFailed(r.proxied443))
 	}
 
@@ -763,6 +776,15 @@ func runEngineTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 			fmt.Sprintf("proxy_url is invalid and is ignored: %v", r.proxyErr),
 		)
 	}
+	if r.roots != nil {
+		dprintln("    Trust: the system trust store and postback_ca_pem")
+	}
+	if r.caErr != nil {
+		printResult(checkEnginePostbackCA, false, fmt.Sprintf(
+			"postback_ca_pem is invalid and is ignored; the system trust store alone is used: %v",
+			r.caErr,
+		))
+	}
 	// The handshakes are evidence for the HEAD below, which takes the path the
 	// postback client would and decides whether results get through.
 	report(checkResult{
@@ -810,6 +832,11 @@ func runEngineTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 	dprintln("    - Every command result is posted to this host; until it is reachable they spool")
 	dprintln("    - Check firewall and proxy rules for outbound HTTPS to", r.hostPort)
 	dprintln("    - Verify DNS resolution for", r.host)
+	dprintln(
+		"    - A certificate error means neither the system trust store nor postback_ca_pem " +
+			"(--postback-ca-file on --update) holds the CA that issued the server's certificate; " +
+			"an https:// proxy is checked against the system trust store alone",
+	)
 	dprintln("    - Set proxy_url (--proxy-url on --update) if egress needs a proxy")
 }
 
@@ -839,8 +866,13 @@ type engineResult struct {
 	proxy    *url.URL
 	proxyErr error
 	source   string
-	direct   bool
-	proxied  bool
+	// roots is what the server is verified against: the system trust store
+	// with postback_ca_pem, or nil for the system store alone. caErr is why a
+	// saved postback_ca_pem is not in it.
+	roots   *x509.CertPool
+	caErr   error
+	direct  bool
+	proxied bool
 	// via names the path the HEAD took: "(direct)" or "through <proxy>".
 	via     string
 	status  int
@@ -857,8 +889,9 @@ func (r engineResult) proxyLine() string {
 // checkEngine resolves the proxy the way the postback client does (the
 // explicit proxy_url, else this shell's environment), tests a TLS handshake
 // to the engine directly and through the proxy, then sends a HEAD along the
-// path the agent would use. rewst_engine_host may carry a port (the e2e
-// fixture serves on 8443); the agent's own postback URL is https on it.
+// path the agent would use, each trusting postback_ca_pem as the postback
+// does (sc-143993). rewst_engine_host may carry a port (the e2e fixture
+// serves on 8443); the agent's own postback URL is https on it.
 func checkEngine(device agent.Device, dialer tlsDialer) engineResult {
 	// The URL the agent would post a result for enginePingID to; the caller
 	// has checked it builds. Its host and port are what the handshakes test,
@@ -873,6 +906,7 @@ func checkEngine(device agent.Device, dialer tlsDialer) engineResult {
 		}
 	}
 	r.hostPort = net.JoinHostPort(r.host, port)
+	r.roots, r.caErr = device.PostbackRootCAs()
 
 	explicit := strings.TrimSpace(device.ProxyURL)
 	proxy, err := utils.ResolveProxy(explicit)
@@ -892,17 +926,17 @@ func checkEngine(device agent.Device, dialer tlsDialer) engineResult {
 	}
 
 	dprintf("    Testing HTTPS (port %s, direct)... ", port)
-	r.direct = dialer.Dial(r.host, port)
+	r.direct = dialer.Dial(r.host, port, r.roots)
 	dprintln(okOrFailed(r.direct))
 	r.via = "(direct)"
 	if r.proxy != nil {
 		dprintf("    Testing HTTPS (port %s) through %s... ", port, utils.DescribeProxy(r.proxy))
-		r.proxied = dialer.DialViaProxy(r.proxy, r.host, port)
+		r.proxied = dialer.DialViaProxy(r.proxy, r.host, port, r.roots)
 		dprintln(okOrFailed(r.proxied))
 		r.via = "through " + utils.DescribeProxy(r.proxy)
 	}
 	dprintf("    Testing HEAD %s %s... ", r.pingURL, r.via)
-	r.status, r.headErr = dialer.Head(r.proxy, pingURL)
+	r.status, r.headErr = dialer.Head(r.proxy, pingURL, r.roots)
 	if r.headErr != nil {
 		dprintln("FAILED")
 	} else {
@@ -975,22 +1009,21 @@ func readSpoolState(dir string) spoolState {
 }
 
 // headRequest sends one HEAD to rawURL through proxy (nil for direct) with
-// the agent's own proxy transport, without following a redirect, and returns
-// the status answered. Any answer proves the path is open; only a transport
-// failure is an error.
-func headRequest(proxy *url.URL, rawURL string) (int, error) {
+// the postback client's own transport, without following a redirect, and
+// returns the status answered. Any answer proves the path is open; only a
+// transport failure is an error.
+func headRequest(proxy *url.URL, rawURL string, roots *x509.CertPool) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	transport := utils.ProxyTransport(func(*http.Request) (*url.URL, error) {
-		return proxy, nil
-	})
-	defer transport.CloseIdleConnections()
 	client := &http.Client{
-		Transport: transport,
+		Transport: utils.ProxyTransportWithRoots(
+			func(*http.Request) (*url.URL, error) { return proxy, nil }, roots,
+		),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return 0, err
@@ -1004,8 +1037,10 @@ func headRequest(proxy *url.URL, rawURL string) (int, error) {
 }
 
 // testTLSConnectionViaProxy opens the agent's CONNECT tunnel through proxy to
-// host:port (utils.DialTunnel) and completes a TLS handshake inside it.
-func testTLSConnectionViaProxy(proxy *url.URL, host, port string) bool {
+// host:port (utils.DialTunnel) and completes a TLS handshake inside it. The
+// tunnel verifies an https:// proxy against the system trust store; roots are
+// for the server behind it, as in the postback client.
+func testTLSConnectionViaProxy(proxy *url.URL, host, port string, roots *x509.CertPool) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, err := utils.DialTunnel(ctx, proxy, net.JoinHostPort(host, port))
@@ -1013,7 +1048,11 @@ func testTLSConnectionViaProxy(proxy *url.URL, host, port string) bool {
 		return false
 	}
 	defer func() { _ = conn.Close() }()
-	tunneled := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+	tunneled := tls.Client(conn, &tls.Config{
+		ServerName: host,
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    roots,
+	})
 	return tunneled.HandshakeContext(ctx) == nil
 }
 
@@ -1122,13 +1161,14 @@ func dialBroker(broker *url.URL, cfg *tls.Config, proxy *url.URL) error {
 	return tls.Client(conn, c).HandshakeContext(ctx)
 }
 
-func testTLSConnection(host, port string) bool {
+func testTLSConnection(host, port string, roots *x509.CertPool) bool {
 	conn, err := tls.DialWithDialer(
 		&net.Dialer{Timeout: 10 * time.Second},
 		"tcp",
 		net.JoinHostPort(host, port),
 		&tls.Config{
 			MinVersion: tls.VersionTLS12,
+			RootCAs:    roots,
 		},
 	)
 	if err != nil {

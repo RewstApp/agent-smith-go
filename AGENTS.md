@@ -104,7 +104,7 @@ The agent uses a JSON configuration file (`config.json`, `0600`) containing, amo
 }
 ```
 
-`broker` selects the gateway: empty or `"azure_iot_hub"` uses `shared_access_key` and `azure_iot_hub_host`; `"mqtt"` uses `mqtt_broker_url`, `mqtt_username`/`mqtt_password` and/or `mqtt_client_cert_pem`/`mqtt_client_key_pem`, `mqtt_ca_pem` and `mqtt_command_topic` instead, publishes to `mqtt_results_topic`, `mqtt_reported_topic` and `mqtt_status_topic` when they are set, and reads its runtime settings from `mqtt_desired_topic` when it is. The full list of keys - which the config endpoint supplies, which the install flags set, and which the device twin can change - is step 3 of the README's "Connecting Agent Smith to your workflow or server".
+`broker` selects the gateway: empty or `"azure_iot_hub"` uses `shared_access_key` and `azure_iot_hub_host`; `"mqtt"` uses `mqtt_broker_url`, `mqtt_username`/`mqtt_password` and/or `mqtt_client_cert_pem`/`mqtt_client_key_pem`, `mqtt_ca_pem` and `mqtt_command_topic` instead, publishes to `mqtt_results_topic`, `mqtt_reported_topic` and `mqtt_status_topic` when they are set, and reads its runtime settings from `mqtt_desired_topic` when it is. Results posted over HTTPS go to `rewst_engine_host` or the `postback_url` template, checked against the system trust store plus `postback_ca_pem`. The full list of keys - which the config endpoint supplies, which the install flags set, and which the device twin can change - is step 3 of the README's "Connecting Agent Smith to your workflow or server".
 
 ## System Information Collection
 

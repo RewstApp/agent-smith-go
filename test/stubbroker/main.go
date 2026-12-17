@@ -80,6 +80,14 @@ const modeAck = "ack"
 // platforms only.
 const certValidity = 30 * 24 * time.Hour
 
+// The fixture's two CAs. brokerCAName is in the host's trust store while a job
+// runs, so privateCAName must differ: a verifier that looks an issuer up by
+// name would otherwise find the trusted one.
+const (
+	brokerCAName  = "Rewst Integration Test Stub Broker CA"
+	privateCAName = "Rewst Integration Test Private Postback CA"
+)
+
 func main() {
 	listen := flag.String("listen", ":8883", "address to listen on")
 	host := flag.String("host", "", "DNS name to issue the server certificate for (required)")
@@ -99,6 +107,18 @@ func main() {
 		"postback-listen",
 		"",
 		"TLS address for the stand-in engine's postback receiver, served with the broker's CA; empty disables",
+	)
+	privatePostbackListen := flag.String(
+		"private-postback-listen",
+		"",
+		"TLS address for a second postback receiver, whose certificate a CA of its own issued "+
+			"(sc-143993); empty disables; needs -private-postback-ca-out",
+	)
+	privatePostbackCAOut := flag.String(
+		"private-postback-ca-out",
+		"",
+		"path to write that CA's certificate PEM to, for the agent's postback_ca_pem; "+
+			"no host trust store is to hold it",
 	)
 	engineTimeout := flag.Duration(
 		"engine-timeout",
@@ -174,14 +194,18 @@ func main() {
 		)
 	}
 
-	tlsConfig, caPEM, err := newTLSConfig(*host)
+	if (*privatePostbackListen == "") != (*privatePostbackCAOut == "") {
+		log.Fatal("-private-postback-listen and -private-postback-ca-out go together")
+	}
+
+	tlsConfig, caPEM, err := newTLSConfig(*host, brokerCAName)
 	if err != nil {
 		log.Fatalf("failed to mint certificate chain: %v", err)
 	}
 	// The optional listeners are bound before the CA is written, so a port
 	// that is taken fails the start step - which waits for the CA - with the
 	// reason in the log, instead of an exit after the step has passed.
-	var wsLn, proxyLn net.Listener
+	var wsLn, proxyLn, privateLn net.Listener
 	if *wsListen != "" {
 		if wsLn, err = net.Listen("tcp", *wsListen); err != nil {
 			log.Fatalf("failed to listen for WebSocket on %s: %v", *wsListen, err)
@@ -190,6 +214,19 @@ func main() {
 	if *proxyListen != "" {
 		if proxyLn, err = net.Listen("tcp", *proxyListen); err != nil {
 			log.Fatalf("failed to listen for the proxy on %s: %v", *proxyListen, err)
+		}
+	}
+	if *privatePostbackListen != "" {
+		privateTLS, privateCAPEM, err := newTLSConfig(*host, privateCAName)
+		if err != nil {
+			log.Fatalf("failed to mint the private certificate chain: %v", err)
+		}
+		if privateLn, err = tls.Listen("tcp", *privatePostbackListen, privateTLS); err != nil {
+			log.Fatalf("failed to listen for private postbacks on %s: %v",
+				*privatePostbackListen, err)
+		}
+		if err := os.WriteFile(*privatePostbackCAOut, privateCAPEM, 0o644); err != nil {
+			log.Fatalf("failed to write the private CA certificate: %v", err)
 		}
 	}
 	if err := os.WriteFile(*caOut, caPEM, 0o644); err != nil {
@@ -242,6 +279,20 @@ func main() {
 		}()
 	}
 
+	if privateLn != nil {
+		go func() {
+			log.Printf("stub engine postback receiver behind a private CA listening on https://%s",
+				hostPort(*host, *privatePostbackListen))
+			srv := &http.Server{
+				Handler:           h.postbackMux(),
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			if err := srv.Serve(privateLn); err != nil {
+				log.Fatalf("private postback listener failed: %v", err)
+			}
+		}()
+	}
+
 	if wsLn != nil {
 		go serveWebSocket(wsLn, tlsConfig, *modeFile)
 	}
@@ -275,19 +326,19 @@ func main() {
 	}
 }
 
-// newTLSConfig mints a throwaway CA and a leaf certificate for host, returning a
-// server TLS config using the leaf and the CA certificate in PEM form. A real
-// two-level chain is used rather than a single self-signed certificate because
-// the platform verifiers differ in how willingly they accept a certificate that
-// is simultaneously its own root and the TLS leaf.
-func newTLSConfig(host string) (*tls.Config, []byte, error) {
+// newTLSConfig mints a throwaway CA named caName and a leaf certificate for
+// host, returning a server TLS config using the leaf and the CA certificate in
+// PEM form. A real two-level chain is used rather than a single self-signed
+// certificate because the platform verifiers differ in how willingly they
+// accept a certificate that is simultaneously its own root and the TLS leaf.
+func newTLSConfig(host, caName string) (*tls.Config, []byte, error) {
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return nil, nil, err
 	}
 	caTemplate := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "Rewst Integration Test Stub Broker CA"},
+		Subject:               pkix.Name{CommonName: caName},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(certValidity),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,

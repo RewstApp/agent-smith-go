@@ -406,6 +406,223 @@ jobs:
         with:
           mode: stop
 
+  # ---- Postbacks to a results server behind a private CA (sc-143993) ----
+  # The fixture serves a second postback receiver whose certificate comes from
+  # a CA no step installs in the runner's trust store. With postback_url
+  # pointing there and nothing else, a command's result is refused by the TLS
+  # check, spooled, and --diagnostic --json fails the engine. An --update
+  # --postback-ca-file with that CA then delivers the spooled result and the
+  # next command's, and the diagnostic passes.
+  hermetic-postback-ca:
+    permissions:
+      contents: read
+    needs: [build, build-integration-test, set-matrix]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.set-matrix.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up the hermetic scenario with a results server behind a private CA
+        timeout-minutes: 20
+        id: setup
+        uses: ./.github/actions/hermetic-setup
+        with:
+          os: ${{ matrix.os }}
+          binary: ${{ matrix.binary }}
+          org_id: ${{ vars.IT_ORG_ID }}
+          device_id: hermetic-${{ github.run_id }}-${{ matrix.os }}-postback-ca
+          service: ${{ matrix.service }}
+          log_file: ${{ matrix.log_file }}
+          private_postback: "true"
+          extra_args: --postback-max-attempts 2 --postback-base-retry-backoff-seconds 1 --health-report-interval-seconds 5
+
+      - name: Baseline "Subscribed to messages" before pointing the results at the private server
+        id: bl_sub_url
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Subscribed to messages"
+
+      - name: Point the results at the private server without its CA
+        timeout-minutes: 10
+        uses: ./.github/actions/run-agent
+        with:
+          binary: ${{ matrix.binary }}
+          args: --update --org-id ${{ vars.IT_ORG_ID }} --no-auto-updates --postback-url 'https://${{ steps.setup.outputs.private_postback_host }}/results/{post_id}'
+
+      - name: Wait for the agent to subscribe again after the update
+        timeout-minutes: 6
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Subscribed to messages
+          baseline_count: ${{ steps.bl_sub_url.outputs.count }}
+          max_attempts: "60"
+          interval_seconds: "2"
+
+      - name: Baseline "spooled for later delivery" before the refused result
+        id: bl_spooled
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Postback result spooled for later delivery
+
+      - name: Enqueue a command whose result the agent cannot deliver yet
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          SCENARIO: quick
+          COUNT: 1
+          POST_ID_PREFIX: refused
+
+      - name: Wait for the refused result to be spooled
+        timeout-minutes: 5
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Postback result spooled for later delivery
+          baseline_count: ${{ steps.bl_spooled.outputs.count }}
+          max_attempts: "60"
+          interval_seconds: "2"
+
+      - name: Assert the certificate was what stopped it
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-contains
+        with:
+          log_file: ${{ matrix.log_file }}
+          patterns: |
+            tls: failed to verify certificate
+
+      - name: Assert no postback reached the engine
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-postback-responses
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          POST_ID: refused-1
+          RECORDED: "false"
+          MAX_ATTEMPTS: "0"
+          TIMEOUT_SECONDS: "30"
+
+      - name: Assert --diagnostic --json fails the engine without the CA
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-diagnostic-json
+        env:
+          AGENT_BINARY: ${{ github.workspace }}/dist/${{ matrix.binary }}
+          ORG_ID: ${{ vars.IT_ORG_ID }}
+          EXPECT_EXIT: "2"
+          CHECKS: |-
+            hub.transport=true
+            engine.direct=false
+            engine.reachable=false
+            engine.spool=false
+
+      - name: Baseline "Subscribed to messages" before the CA update
+        id: bl_sub_ca
+        uses: ./.github/actions/capture-log-count
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: "Subscribed to messages"
+
+      - name: Give the agent the private CA with --update
+        timeout-minutes: 10
+        uses: ./.github/actions/run-agent
+        with:
+          binary: ${{ matrix.binary }}
+          args: --update --org-id ${{ vars.IT_ORG_ID }} --no-auto-updates --postback-ca-file '${{ steps.setup.outputs.private_ca_file }}'
+
+      - name: Wait for the agent to subscribe again with the CA
+        timeout-minutes: 6
+        uses: ./.github/actions/wait-for-log-line
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: Subscribed to messages
+          baseline_count: ${{ steps.bl_sub_ca.outputs.count }}
+          max_attempts: "60"
+          interval_seconds: "2"
+
+      - name: Assert the spooled result arrived at the private server
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-postback-body
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          POST_ID: refused-1
+          POSTBACK_PATH: /results/refused-1
+          FIELDS: ""
+          TIMEOUT_SECONDS: "120"
+
+      - name: Enqueue a command whose result goes straight to the private server
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-enqueue-commands
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          SCENARIO: quick
+          COUNT: 1
+          POST_ID_PREFIX: trusted
+
+      - name: Assert that result arrived too
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-postback-body
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          POST_ID: trusted-1
+          POSTBACK_PATH: /results/trusted-1
+          FIELDS: ""
+          TIMEOUT_SECONDS: "60"
+
+      - name: Assert --diagnostic --json passes the engine with the CA
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-diagnostic-json
+        env:
+          AGENT_BINARY: ${{ github.workspace }}/dist/${{ matrix.binary }}
+          ORG_ID: ${{ vars.IT_ORG_ID }}
+          EXPECT_EXIT: "0"
+          CHECKS: |-
+            hub.transport=true
+            engine.direct=true
+            engine.reachable=true
+            engine.spool=true
+
+      - name: Dump agent log on failure
+        if: failure()
+        uses: ./.github/actions/dump-agent-log
+        with:
+          log_file: ${{ matrix.log_file }}
+
+      - name: Stop stub config endpoint
+        timeout-minutes: 15
+        if: always()
+        uses: ./.github/actions/stub-config
+        with:
+          mode: stop
+
+      - name: Stop stub broker and engine
+        timeout-minutes: 15
+        if: always()
+        uses: ./.github/actions/stub-broker
+        with:
+          mode: stop
+
   # ---- Command journal: redelivery after a lost PUBACK, journal full ----
   # The broker is told to lose the device's next PUBACK (/_control/devices/{id}/
   # lose-next-puback): the message stays in flight and comes back with DUP on

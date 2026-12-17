@@ -96,6 +96,18 @@ inputs:
       host store. Serve it to the agent as rewst_engine_host.
     required: false
     default: "8443"
+  private_postback:
+    description: >-
+      "true" also serves the postback receiver on private_postback_port with a
+      certificate from a second CA (sc-143993). This action never installs
+      that CA in the host's trust store, so the agent reaches the receiver
+      only with the CA in postback_ca_pem. Off by default.
+    required: false
+    default: "false"
+  private_postback_port:
+    description: "TLS port for that receiver when private_postback is true"
+    required: false
+    default: "8445"
 
 outputs:
   host:
@@ -107,6 +119,12 @@ outputs:
   engine_host:
     description: "host:port to serve as rewst_engine_host so the agent posts results back to the fixture"
     value: ${{ inputs.host }}:${{ inputs.postback_port }}
+  private_postback_host:
+    description: "host:port of the postback receiver behind the private CA (private_postback only)"
+    value: ${{ inputs.host }}:${{ inputs.private_postback_port }}
+  private_ca_file:
+    description: "Path of that CA's certificate PEM (private_postback only)"
+    value: ${{ steps.paths.outputs.private_ca_file }}
   log_file:
     description: "Path the broker's own log is written to"
     value: ${{ steps.paths.outputs.log_file }}
@@ -129,6 +147,7 @@ runs:
         "log_file=$(Join-Path $workdir 'broker.log')"        >> $env:GITHUB_OUTPUT
         "mode_file=$(Join-Path $workdir 'mode')"             >> $env:GITHUB_OUTPUT
         "ca_file=$(Join-Path $workdir 'ca.pem')"             >> $env:GITHUB_OUTPUT
+        "private_ca_file=$(Join-Path $workdir 'private-ca.pem')" >> $env:GITHUB_OUTPUT
         "pid_file=$(Join-Path $workdir 'broker.pid')"        >> $env:GITHUB_OUTPUT
 
     - name: Setup go
@@ -158,6 +177,9 @@ runs:
         PROXY_PORT: ${{ inputs.proxy_port }}
         GENERIC_AUTH: ${{ inputs.generic_auth }}
         GENERIC_TOPIC: ${{ inputs.generic_topic }}
+        PRIVATE_POSTBACK: ${{ inputs.private_postback }}
+        PRIVATE_POSTBACK_PORT: ${{ inputs.private_postback_port }}
+        PRIVATE_CA_FILE: ${{ steps.paths.outputs.private_ca_file }}
       run: |
         set -euo pipefail
         printf 'withhold' > "$MODE_FILE"
@@ -167,6 +189,9 @@ runs:
         fi
         if [ -n "$GENERIC_AUTH" ]; then
           proxy_args+=(-generic-auth "$GENERIC_AUTH" -generic-topic "$GENERIC_TOPIC")
+        fi
+        if [ "$PRIVATE_POSTBACK" = "true" ]; then
+          proxy_args+=(-private-postback-listen ":$PRIVATE_POSTBACK_PORT" -private-postback-ca-out "$PRIVATE_CA_FILE")
         fi
         rm -f "$CA_FILE"
         # The fixture is behind the `integration` build tag; see its package doc.
@@ -237,6 +262,9 @@ runs:
         PROXY_PORT: ${{ inputs.proxy_port }}
         GENERIC_AUTH: ${{ inputs.generic_auth }}
         GENERIC_TOPIC: ${{ inputs.generic_topic }}
+        PRIVATE_POSTBACK: ${{ inputs.private_postback }}
+        PRIVATE_POSTBACK_PORT: ${{ inputs.private_postback_port }}
+        PRIVATE_CA_FILE: ${{ steps.paths.outputs.private_ca_file }}
       run: |
         $ErrorActionPreference = 'Stop'
         Set-Content -Path $env:MODE_FILE -Value 'withhold' -NoNewline
@@ -275,6 +303,12 @@ runs:
           $arguments += @(
             "-generic-auth", "`"$($env:GENERIC_AUTH)`"",
             "-generic-topic", "`"$($env:GENERIC_TOPIC)`""
+          )
+        }
+        if ($env:PRIVATE_POSTBACK -eq 'true') {
+          $arguments += @(
+            "-private-postback-listen", "`":$($env:PRIVATE_POSTBACK_PORT)`"",
+            "-private-postback-ca-out", "`"$($env:PRIVATE_CA_FILE)`""
           )
         }
         $arguments = $arguments -join ' '

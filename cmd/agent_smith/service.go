@@ -342,7 +342,9 @@ func (svc *serviceContext) Execute(
 	}
 	svc.proxyFn.Store(&proxy)
 	if svc.HTTPClient != nil && svc.HTTPClient.Transport == nil {
-		svc.HTTPClient.Transport = utils.ProxyTransport(svc.liveProxy)
+		svc.HTTPClient.Transport = utils.ProxyTransportWithRoots(
+			svc.liveProxy, postbackRoots(device, logger),
+		)
 	}
 	if device.ProxyURL != "" {
 		logger.Info(
