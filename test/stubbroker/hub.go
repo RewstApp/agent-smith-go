@@ -65,6 +65,11 @@ type deviceState struct {
 	pubacks int
 	// authRefusals counts CONNECTs refused for a wrong login in generic mode.
 	authRefusals int
+	// refuseCommands makes the broker answer the device's command subscription
+	// with the return code 0x80, as one whose access rules forbid the topic
+	// does, and subscribeRefusals counts those answers (sc-149475).
+	refuseCommands    bool
+	subscribeRefusals int
 	// loseNextPuback makes the broker ignore the device's next PUBACK: the
 	// message stays in flight, is requeued when the connection drops, and is
 	// redelivered with DUP on the next subscribe - the lost-acknowledgement
@@ -336,6 +341,40 @@ func (h *hub) setOnline(deviceID string) {
 	defer h.mu.Unlock()
 	h.device(deviceID).offlineUntil = time.Time{}
 	log.Printf("%s: online", deviceID)
+}
+
+// setRefuseCommands makes the broker refuse deviceID's command subscription,
+// or grant it again. Refusing drops the device's connections, so the agent
+// has to subscribe anew; granting leaves it to the agent's own retry.
+func (h *hub) setRefuseCommands(deviceID string, refuse bool) int {
+	h.mu.Lock()
+	d := h.device(deviceID)
+	d.refuseCommands = refuse
+	var conns []*clientConn
+	if refuse {
+		for c := range d.conns {
+			conns = append(conns, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range conns {
+		_ = c.conn.Close()
+	}
+	log.Printf("%s: command subscription refused: %t; dropped %d connection(s)",
+		deviceID, refuse, len(conns))
+	return len(conns)
+}
+
+// refusesCommands reports whether deviceID's command subscription is to be
+// refused now, and counts it when it is.
+func (h *hub) refusesCommands(deviceID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	d := h.device(deviceID)
+	if d.refuseCommands {
+		d.subscribeRefusals++
+	}
+	return d.refuseCommands
 }
 
 // subscribed registers c as deviceID's live subscriber and flushes to it.
@@ -668,6 +707,8 @@ type deviceSnapshot struct {
 	LoseNextPuback bool `json:"lose_next_puback"`
 	// AuthRefusals counts CONNECTs refused for a wrong login (generic mode).
 	AuthRefusals int `json:"auth_refusals"`
+	// SubscribeRefusals counts command subscriptions refused with 0x80.
+	SubscribeRefusals int `json:"subscribe_refusals"`
 }
 
 func (h *hub) snapshot(deviceID string) deviceSnapshot {
@@ -675,15 +716,16 @@ func (h *hub) snapshot(deviceID string) deviceSnapshot {
 	defer h.mu.Unlock()
 	d := h.device(deviceID)
 	return deviceSnapshot{
-		Queued:         len(d.queue),
-		Inflight:       len(d.inflight),
-		Delivered:      d.delivered,
-		Connects:       d.connects,
-		Connected:      len(d.conns),
-		Offline:        time.Now().Before(d.offlineUntil),
-		Pubacks:        d.pubacks,
-		LoseNextPuback: d.loseNextPuback,
-		AuthRefusals:   d.authRefusals,
+		Queued:            len(d.queue),
+		Inflight:          len(d.inflight),
+		Delivered:         d.delivered,
+		Connects:          d.connects,
+		Connected:         len(d.conns),
+		Offline:           time.Now().Before(d.offlineUntil),
+		Pubacks:           d.pubacks,
+		LoseNextPuback:    d.loseNextPuback,
+		AuthRefusals:      d.authRefusals,
+		SubscribeRefusals: d.subscribeRefusals,
 	}
 }
 
@@ -1091,7 +1133,9 @@ func (h *hub) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 
 // handleDevice serves /_control/devices/{id} (snapshot), the offline and
 // online controls at /_control/devices/{id}/offline?seconds=N and
-// /_control/devices/{id}/online, the lose-next-puback arm, and
+// /_control/devices/{id}/online, the lose-next-puback arm,
+// /_control/devices/{id}/refuse-commands?refuse=true|false (the command
+// subscription, sc-149475),
 // /_control/devices/{id}/twin (the reported properties as last merged), and
 // /_control/devices/{id}/desired (set or read the desired properties).
 func (h *hub) handleDevice(w http.ResponseWriter, r *http.Request) {
@@ -1112,6 +1156,15 @@ func (h *hub) handleDevice(w http.ResponseWriter, r *http.Request) {
 	case "online":
 		h.setOnline(id)
 		_ = json.NewEncoder(w).Encode(map[string]any{"device_id": id, "online": true})
+	case "refuse-commands":
+		refuse, err := strconv.ParseBool(r.URL.Query().Get("refuse"))
+		if err != nil || r.Method != http.MethodPost {
+			http.Error(w, "POST with ?refuse=true or ?refuse=false", http.StatusBadRequest)
+			return
+		}
+		dropped := h.setRefuseCommands(id, refuse)
+		_ = json.NewEncoder(w).
+			Encode(map[string]any{"device_id": id, "refuse": refuse, "dropped": dropped})
 	case "lose-next-puback":
 		h.loseNextPuback(id)
 		_ = json.NewEncoder(w).Encode(map[string]any{"device_id": id, "lose_next_puback": true})

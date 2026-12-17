@@ -478,6 +478,10 @@ func serve(conn net.Conn, modeFile string) {
 			c2d, twinDesired, desired := false, false, false
 			for _, f := range filters {
 				switch {
+				case broker != nil && broker.isCommandFilter(client.clientID, f) &&
+					broker.refusesCommands(client.clientID):
+					log.Printf("[%s] refusing %s with 0x80", remote, f)
+					suback = append(suback, 0x80)
 				case broker != nil && broker.isCommandFilter(client.clientID, f):
 					suback = append(suback, 0x01)
 					c2d = true

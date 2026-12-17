@@ -97,11 +97,14 @@ func announceOnline(
 	}
 }
 
-// announceStopped publishes the presence of a service that is stopping. The
-// DISCONNECT that follows makes the broker discard the last will, so without
-// this the retained presence would keep saying online. The wait is bounded
-// like the unsubscribe beside it: a stop never hangs on the broker.
-func announceStopped(client mqtt.Client, topic string, logger hclog.Logger) {
+// announceOffline publishes the presence of a cycle about to disconnect that
+// no command can reach afterwards: the service is stopping, or the broker
+// refused the command subscription (sc-149475). The DISCONNECT that follows
+// makes the broker discard the last will, so without this the retained
+// presence would keep saying what it said before - online, after a stop or a
+// reconnect the agent itself asked for. The wait is bounded like the
+// unsubscribe beside it: a stop never hangs on the broker.
+func announceOffline(client mqtt.Client, topic, reason string, logger hclog.Logger) {
 	if !client.IsConnected() {
 		// The broker publishes, or has published, the last will.
 		return
@@ -109,17 +112,21 @@ func announceStopped(client mqtt.Client, topic string, logger hclog.Logger) {
 	err := mqtt.PublishState(
 		client,
 		topic,
-		mqtt.Presence{Online: false, Reason: mqtt.StoppedReason},
+		mqtt.Presence{Online: false, Reason: reason},
 		utils.MqttUnsubscribeTimeout,
 		nil,
 	)
 	if err != nil {
 		logger.Warn(
-			"Failed to publish that the agent stopped; its retained presence may still say online",
-			"topic", topic,
-			"error", err,
+			"Failed to publish that the agent is offline; its retained presence may still say online",
+			"topic",
+			topic,
+			"reason",
+			reason,
+			"error",
+			err,
 		)
 		return
 	}
-	logger.Info("Presence published", "topic", topic, "online", false, "reason", mqtt.StoppedReason)
+	logger.Info("Presence published", "topic", topic, "online", false, "reason", reason)
 }

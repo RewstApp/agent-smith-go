@@ -798,11 +798,18 @@ func TestTwinSettingsLoop_OverflowDuringAGetStillRefetches(t *testing.T) {
 			return
 		}
 		flooded = true
-		// More PATCHes than the buffer holds, while the first GET is out.
+		// More PATCHes than the buffer holds, while the first GET is out. Only
+		// the first names a setting: each one applied is a synced write of the
+		// config file, and a buffer full of those outlasts the waits below on
+		// a slow disk.
 		for v := 1; v <= 80; v++ {
+			patch := fmt.Sprintf(`{"$version":%d}`, v)
+			if v == 1 {
+				patch = `{"$version":1,"command_timeout_seconds":1}`
+			}
 			client.deliver(
 				fmt.Sprintf("$iothub/twin/PATCH/properties/desired/?$version=%d", v),
-				fmt.Sprintf(`{"$version":%d,"command_timeout_seconds":%d}`, v, v),
+				patch,
 			)
 		}
 	}
@@ -817,6 +824,12 @@ func TestTwinSettingsLoop_OverflowDuringAGetStillRefetches(t *testing.T) {
 		<-done
 	}()
 	first := client.waitForRIDs(t, twinGetPrefix, 1)[0]
+	// The GET is recorded before the flood, so the buffer may still be full:
+	// an answer delivered now would be dropped too, and the loop would ask
+	// again only after twinGetTimeout. Wait for the first PATCH to leave it.
+	waitUntil(t, "the loop to take a PATCH from the full buffer", func() bool {
+		return svc.liveDeviceOr(agent.Device{}).ResolvedCommandTimeout() != 120*time.Second
+	})
 	// The first GET's answer is older than what was dropped.
 	client.deliver(
 		"$iothub/twin/res/200/?$rid="+first,

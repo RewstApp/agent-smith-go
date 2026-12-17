@@ -481,12 +481,15 @@ func TestAnnounceOnline_RetriesUntilAcknowledged(t *testing.T) {
 	}
 }
 
-func TestAnnounceStopped_AFailureIsLoggedAndReturns(t *testing.T) {
+func TestAnnounceOffline_AFailureIsLoggedAndReturns(t *testing.T) {
 	client := &stateBroker{
 		failures: map[string][]error{testStatusTopic: {errors.New("no PUBACK")}},
 	}
 	var buf bytes.Buffer
-	announceStopped(client, testStatusTopic, hclog.New(&hclog.LoggerOptions{Output: &buf}))
+	announceOffline(
+		client, testStatusTopic, inmqtt.StoppedReason,
+		hclog.New(&hclog.LoggerOptions{Output: &buf}),
+	)
 	if !strings.Contains(buf.String(), "its retained presence may still say online") {
 		t.Errorf("log:\n%s", buf.String())
 	}

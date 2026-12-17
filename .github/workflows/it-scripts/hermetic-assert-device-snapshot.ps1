@@ -1,8 +1,9 @@
 # Assert the stub broker's view of the device (sc-126322), polling
 # GET /_control/devices/{id} until every given expectation holds or
 # TIMEOUT_SECONDS pass. Env: ENGINE_URL, DEVICE_ID, TIMEOUT_SECONDS, and any of
-# DELIVERED, INFLIGHT, QUEUED (exact counts), MIN_PUBACKS and, for a generic
-# MQTT broker (sc-139471), MIN_AUTH_REFUSALS (floors).
+# DELIVERED, INFLIGHT, QUEUED (exact counts), MIN_PUBACKS,
+# MIN_SUBSCRIBE_REFUSALS (sc-149475) and, for a generic MQTT broker
+# (sc-139471), MIN_AUTH_REFUSALS (floors).
 $deadline = (Get-Date).AddSeconds([int]$env:TIMEOUT_SECONDS)
 function Test-Snapshot($s) {
   if ($env:DELIVERED -and [int]$s.delivered -ne [int]$env:DELIVERED) { return "delivered=$($s.delivered), expected $($env:DELIVERED)" }
@@ -10,6 +11,7 @@ function Test-Snapshot($s) {
   if ($env:QUEUED -and [int]$s.queued -ne [int]$env:QUEUED) { return "queued=$($s.queued), expected $($env:QUEUED)" }
   if ($env:MIN_PUBACKS -and [int]$s.pubacks -lt [int]$env:MIN_PUBACKS) { return "pubacks=$($s.pubacks), expected at least $($env:MIN_PUBACKS)" }
   if ($env:MIN_AUTH_REFUSALS -and [int]$s.auth_refusals -lt [int]$env:MIN_AUTH_REFUSALS) { return "auth_refusals=$($s.auth_refusals), expected at least $($env:MIN_AUTH_REFUSALS)" }
+  if ($env:MIN_SUBSCRIBE_REFUSALS -and [int]$s.subscribe_refusals -lt [int]$env:MIN_SUBSCRIBE_REFUSALS) { return "subscribe_refusals=$($s.subscribe_refusals), expected at least $($env:MIN_SUBSCRIBE_REFUSALS)" }
   return ''
 }
 $snap = $null

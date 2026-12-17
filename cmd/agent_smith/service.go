@@ -944,7 +944,7 @@ func (svc *serviceContext) runCycle(
 		defer func() {
 			select {
 			case <-stopped:
-				announceStopped(client, topic, logger)
+				announceOffline(client, topic, mqtt.StoppedReason, logger)
 			default:
 			}
 		}()
@@ -992,8 +992,16 @@ func (svc *serviceContext) runCycle(
 		_ = notifier.Notify("AgentStatus:Stopped") // Best effort notification
 		return true, false, 0
 	}
-	if token.Error() != nil {
-		logger.Error("Failed to subscribe", "error", token.Error())
+	// A refused subscription ends the cycle like any other failure, before
+	// anything below can say the agent is reachable: online to the plugins and
+	// on mqtt_status_topic, and an update confirmed that should be rolled back
+	// (sc-149475).
+	if err := mqtt.SubscribeError(token); err != nil {
+		logger.Error("Failed to subscribe", "topic", topic, "error", err)
+		if status := device.StatusTopic(); status != "" &&
+			errors.Is(err, mqtt.ErrSubscriptionRefused) {
+			announceOffline(client, status, mqtt.SubscriptionRefusedReason, logger)
+		}
 		return false, false, 0
 	}
 	subscribed = true
