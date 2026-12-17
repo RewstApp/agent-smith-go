@@ -2,7 +2,6 @@ package agent
 
 import (
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/url"
@@ -417,12 +416,9 @@ func (d Device) MqttTLSConfig() (*tls.Config, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
 
 	if d.MqttCAPEM != "" {
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		if !pool.AppendCertsFromPEM([]byte(d.MqttCAPEM)) {
-			return nil, errors.New("mqtt_ca_pem holds no PEM certificate")
+		pool, err := systemPoolWith("mqtt_ca_pem", d.MqttCAPEM)
+		if err != nil {
+			return nil, err
 		}
 		cfg.RootCAs = pool
 	}

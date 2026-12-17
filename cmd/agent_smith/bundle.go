@@ -379,6 +379,12 @@ func redactConfig(raw []byte) ([]byte, []string, error) {
 		}
 		doc["postback_url"] = agent.RedactPostbackURL(raw)
 	}
+	// postback_ca_pem (sc-143993) is certificates and is shown. Install and
+	// --update refuse one with a private key in it, so only a config.json
+	// edited by hand can hold one.
+	if raw, ok := doc["postback_ca_pem"].(string); ok && agent.HoldsPrivateKey(raw) {
+		doc["postback_ca_pem"] = bundleRedacted
+	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return nil, nil, err

@@ -299,6 +299,10 @@ func runUpdate(params *updateContext) updateResult {
 	if params.PostbackURLProvided {
 		device.PostbackURL = params.PostbackURL
 	}
+	if params.PostbackCA.Provided {
+		device.PostbackCAPEM = params.PostbackCA.PEM
+		warnPostbackCALeftOut(logger, params.PostbackCA.LeftOut)
+	}
 	if params.ReleaseChannelProvided {
 		device.ReleaseChannel = params.ReleaseChannel
 	}

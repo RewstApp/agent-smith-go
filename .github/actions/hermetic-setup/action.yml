@@ -67,6 +67,13 @@ inputs:
       reach nowhere else. Empty (the default) keeps the HTTPS postback.
     required: false
     default: ""
+  private_postback:
+    description: >-
+      "true" also serves the engine's postback receiver with a certificate
+      from a CA the host does not trust (sc-143993); see the stub-broker
+      action and the private_postback_host and private_ca_file outputs.
+    required: false
+    default: "false"
   config_json:
     description: >-
       "true" installs with --config-json from a file holding the
@@ -92,6 +99,12 @@ outputs:
   engine_host:
     description: "host:port the agent posts results to"
     value: ${{ steps.broker.outputs.engine_host }}
+  private_postback_host:
+    description: "host:port of the postback receiver behind the private CA (private_postback only)"
+    value: ${{ steps.broker.outputs.private_postback_host }}
+  private_ca_file:
+    description: "Path of that CA's certificate PEM (private_postback only)"
+    value: ${{ steps.broker.outputs.private_ca_file }}
   host:
     description: "Stub broker host"
     value: ${{ steps.broker.outputs.host }}
@@ -132,6 +145,7 @@ runs:
         proxy: ${{ inputs.proxy }}
         generic_auth: ${{ inputs.generic == 'true' && 'agent:hermetic-generic-s3cret' || '' }}
         generic_topic: hermetic/{device_id}/commands
+        private_postback: ${{ inputs.private_postback }}
 
     - name: Acknowledge subscriptions
       uses: ./.github/actions/stub-broker

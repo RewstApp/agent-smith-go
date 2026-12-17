@@ -31,6 +31,9 @@ type updateContext struct {
 	// an empty value restores the default (sc-139472).
 	PostbackURL         string
 	PostbackURLProvided bool
+	// PostbackCA is --postback-ca-file (sc-143993): it replaces the saved
+	// postback_ca_pem when given, and an empty file clears it.
+	PostbackCA postbackCAFlag
 	// ReleaseChannel replaces the saved release_channel when
 	// ReleaseChannelProvided (sc-129692); absent, the saved one stays.
 	ReleaseChannel         string
@@ -101,6 +104,7 @@ func newUpdateFlagSet(params *updateContext) *flag.FlagSet {
 	bindTuningFlags(fs, &params.Tuning)
 	bindProxyFlag(fs, &params.ProxyURL)
 	bindPostbackURLFlag(fs, &params.PostbackURL)
+	params.PostbackCA.bind(fs)
 	bindReleaseChannelFlag(fs, &params.ReleaseChannel, "")
 	bindUpdateWindowFlag(fs, &params.UpdateWindow)
 	bindLogCompressFlag(fs, &params.LogCompress)
@@ -148,6 +152,9 @@ func newUpdateContext(
 	params.PostbackURLProvided = flagProvided(fs, "postback-url")
 	params.PostbackURL = strings.TrimSpace(params.PostbackURL)
 	if err := agent.ValidatePostbackURL(params.PostbackURL); err != nil {
+		return nil, err
+	}
+	if err := params.PostbackCA.load(fs); err != nil {
 		return nil, err
 	}
 	params.ReleaseChannelProvided = flagProvided(fs, "release-channel")

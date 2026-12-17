@@ -8,7 +8,9 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"log"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -27,7 +29,7 @@ func startFixture(
 	t *testing.T,
 ) (brokerAddr, engineURL, postbackBase string, clientTLS *tls.Config, h *hub) {
 	t.Helper()
-	tlsConfig, caPEM, err := newTLSConfig("127.0.0.1")
+	tlsConfig, caPEM, err := newTLSConfig("127.0.0.1", brokerCAName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,6 +922,64 @@ func TestFixture_PostbackOnTheExtraPathRecordsItsPath(t *testing.T) {
 	if paths["custom-1"] != "/results/custom-1" ||
 		paths["rewst-1"] != "/webhooks/custom/action/rewst-1" {
 		t.Errorf("recorded %v", paths)
+	}
+}
+
+// The second postback receiver (sc-143993) is reached with its own CA and not
+// with the broker's, which is the one the host trusts; a result it takes is
+// the same engine's.
+func TestFixture_PrivatePostbackCAIsNotTheBrokersCA(t *testing.T) {
+	_, engineURL, postbackBase, brokerTLS, h := startFixture(t)
+	privateTLS, privateCAPEM, err := newTLSConfig("127.0.0.1", privateCAName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", privateTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h.postbackMux(), ErrorLog: log.New(io.Discard, "", 0)}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	privateBase := "https://" + ln.Addr().String()
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(privateCAPEM)
+
+	post := func(trust *tls.Config, url string) error {
+		hc := &http.Client{
+			Transport: &http.Transport{TLSClientConfig: trust},
+			Timeout:   30 * time.Second,
+		}
+		defer hc.CloseIdleConnections()
+		resp, err := hc.Post(url, "application/json", strings.NewReader(`{"result":{}}`))
+		if err != nil {
+			return err
+		}
+		return resp.Body.Close()
+	}
+	private := &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	var refused *tls.CertificateVerificationError
+	if err := post(brokerTLS, privateBase+"/results/refused-1"); !errors.As(err, &refused) {
+		t.Errorf("the broker's CA vouched for the private receiver: %v", err)
+	}
+	if err := post(private, postbackBase+"/results/refused-2"); !errors.As(err, &refused) {
+		t.Errorf("the private CA vouched for the public receiver: %v", err)
+	}
+	if err := post(private, privateBase+"/results/trusted-1"); err != nil {
+		t.Errorf("the private CA did not vouch for its own receiver: %v", err)
+	}
+
+	resp, err := http.Get(engineURL + "/_control/postbacks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var all []postback
+	if err := json.NewDecoder(resp.Body).Decode(&all); err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].PostID != "trusted-1" || all[0].Path != "/results/trusted-1" {
+		t.Errorf("recorded %+v, want trusted-1 alone", all)
 	}
 }
 

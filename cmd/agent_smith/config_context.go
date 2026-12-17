@@ -289,6 +289,9 @@ type configContext struct {
 	// value, if any, is kept.
 	PostbackURL         string
 	PostbackURLProvided bool
+	// PostbackCA is --postback-ca-file (sc-143993), saved as postback_ca_pem
+	// when given; otherwise the config endpoint's value, if any, is kept.
+	PostbackCA postbackCAFlag
 
 	// ConfigMaxAttempts and ConfigBaseRetryBackoffSeconds bound the retry of the
 	// install-time config fetch on a transient endpoint answer (sc-118306).
@@ -360,6 +363,7 @@ func newConfigFlagSet(params *configContext) *flag.FlagSet {
 	bindTuningFlags(fs, &params.Tuning)
 	bindProxyFlag(fs, &params.ProxyURL)
 	bindPostbackURLFlag(fs, &params.PostbackURL)
+	params.PostbackCA.bind(fs)
 	bindReleaseChannelFlag(fs, &params.ReleaseChannel, agent.ReleaseChannelStable)
 	bindUpdateWindowFlag(fs, &params.UpdateWindow)
 	bindLogCompressFlag(fs, &params.LogCompress)
@@ -399,6 +403,9 @@ func newConfigContext(
 	params.PostbackURLProvided = flagProvided(fs, "postback-url")
 	params.PostbackURL = strings.TrimSpace(params.PostbackURL)
 	if err := agent.ValidatePostbackURL(params.PostbackURL); err != nil {
+		return nil, err
+	}
+	if err := params.PostbackCA.load(fs); err != nil {
 		return nil, err
 	}
 

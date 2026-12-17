@@ -41,6 +41,7 @@ const (
 	checkHubBroker        = "hub.broker"
 	checkEngineConfigured = "engine.configured"
 	checkEngineProxyURL   = "engine.proxy_url"
+	checkEnginePostbackCA = "engine.postback_ca"
 	checkEngineDirect     = "engine.direct"
 	checkEngineProxy      = "engine.proxy"
 	checkEngineReachable  = "engine.reachable"

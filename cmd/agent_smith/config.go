@@ -106,6 +106,18 @@ func runConfig(params *configContext) error {
 	}
 	response.Configuration.PostbackURL = strings.TrimSpace(response.Configuration.PostbackURL)
 
+	// --postback-ca-file wins over the document's postback_ca_pem the same way
+	// (sc-143993). Either is saved as the certificates in it and nothing else.
+	ca, blocksLeftOut := params.PostbackCA.PEM, params.PostbackCA.LeftOut
+	if !params.PostbackCA.Provided {
+		ca, blocksLeftOut, err = agent.NormalizePostbackCA(response.Configuration.PostbackCAPEM)
+		if err != nil {
+			return fmt.Errorf("invalid configuration: %w", err)
+		}
+	}
+	warnPostbackCALeftOut(logger, blocksLeftOut)
+	response.Configuration.PostbackCAPEM = ca
+
 	if err := validateConfiguration(response.Configuration); err != nil {
 		return fmt.Errorf("invalid configuration: %w", err)
 	}

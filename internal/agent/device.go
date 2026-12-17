@@ -32,7 +32,13 @@ type Device struct {
 	// PostbackURL is an https:// template with one {post_id} the results are
 	// posted to instead of Rewst's /webhooks/custom/action/ path on
 	// RewstEngineHost (sc-139472); empty keeps that default. See ResultURL.
-	PostbackURL     string `json:"postback_url,omitempty"`
+	PostbackURL string `json:"postback_url,omitempty"`
+	// PostbackCAPEM is a PEM bundle the postback trusts on top of the system
+	// store, for a results server whose certificate a private CA issued
+	// (sc-143993). Only the postback uses it. Certificates are not
+	// credentials, so it is in no redaction list; NormalizePostbackCA keeps a
+	// private key out of it. See PostbackRootCAs.
+	PostbackCAPEM   string `json:"postback_ca_pem,omitempty"`
 	SharedAccessKey string `json:"shared_access_key"`
 	AzureIotHubHost string `json:"azure_iot_hub_host"`
 	// Broker selects the command gateway: empty or BrokerAzureIotHub for

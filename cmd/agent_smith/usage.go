@@ -33,6 +33,8 @@ type operationalMode struct {
 	// selector is the primary flag (without leading dashes) that signals the
 	// operator's intent to use this mode (e.g. "config-url").
 	selector string
+	// altSelector is a second flag that selects the mode, if it has one.
+	altSelector string
 	// summary is the one-line invocation fragment shown in the usage summary.
 	summary string
 	// flagSet returns a fresh flag set whose flags carry this mode's per-flag
@@ -63,8 +65,9 @@ func operationalModes() []operationalMode {
 			flagSet:  func() *flag.FlagSet { return newUninstallFlagSet(&uninstallContext{}) },
 		},
 		{
-			name:     "config",
-			selector: "config-url",
+			name:        "config",
+			selector:    "config-url",
+			altSelector: "config-json",
 			summary: fmt.Sprintf(
 				"--org-id <ORG_ID> --config-url <CONFIG URL> --config-secret <CONFIG SECRET> %s",
 				configFlagsList,
@@ -126,7 +129,8 @@ func hasHelpFlag(args []string) bool {
 // selector wins. The boolean is false when no selector is present.
 func detectMode(args []string) (operationalMode, bool) {
 	for _, mode := range operationalModes() {
-		if hasFlag(args, mode.selector) {
+		if hasFlag(args, mode.selector) ||
+			mode.altSelector != "" && hasFlag(args, mode.altSelector) {
 			return mode, true
 		}
 	}
