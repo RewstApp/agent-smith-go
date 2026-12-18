@@ -304,8 +304,9 @@ selectLoop:
 			case "2":
 				runCommandTest()
 			case "3":
-				runConnectivityTestWith(target, dialer)
-				runEngineTestWith(target, dialer, time.Now())
+				now := time.Now()
+				runConnectivityTestWith(target, dialer, now)
+				runEngineTestWith(target, dialer, now)
 			case "4":
 				runTempDirTest(target)
 			case "5":
@@ -315,7 +316,7 @@ selectLoop:
 			case "7":
 				runHostInfo(ctx, params, target)
 			case "8":
-				runFleetHealth(target)
+				runFleetHealth(target, time.Now())
 			case "0", "q", "quit", "exit":
 				if hasMultiple {
 					continue selectLoop
@@ -526,7 +527,7 @@ func runCommandTest() {
 
 // ── Check 3: MQTT/WebSocket connectivity ──
 
-func runConnectivityTestWith(target agentInfo, dialer tlsDialer) {
+func runConnectivityTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 	printSection("MQTT/WebSocket Connectivity")
 
 	if target.Device == nil {
@@ -536,7 +537,7 @@ func runConnectivityTestWith(target agentInfo, dialer tlsDialer) {
 	}
 
 	if target.Device.GenericBroker() {
-		runBrokerConnectivity(*target.Device, dialer)
+		runBrokerConnectivity(*target.Device, dialer, now)
 		return
 	}
 
@@ -784,6 +785,11 @@ func runEngineTestWith(target agentInfo, dialer tlsDialer, now time.Time) {
 			"postback_ca_pem is invalid and is ignored; the system trust store alone is used: %v",
 			r.caErr,
 		))
+	} else {
+		certs, _ := target.Device.PostbackCertificates()
+		reportCertificateExpiry(
+			checkEnginePostbackCAExpiry, certs, now, "results cannot be posted",
+		)
 	}
 	// The handshakes are evidence for the HEAD below, which takes the path the
 	// postback client would and decides whether results get through.
@@ -1059,8 +1065,10 @@ func testTLSConnectionViaProxy(proxy *url.URL, host, port string, roots *x509.Ce
 // runBrokerConnectivity checks a generic MQTT broker (sc-139471): IoT Hub's
 // 8883 and 443 probes mean nothing for it, so the one probe is the
 // connection mqtt_broker_url names, made the way the agent makes it, and the
-// verdict names the transport.
-func runBrokerConnectivity(device agent.Device, dialer tlsDialer) {
+// verdict names the transport. The certificates the connection is made with
+// are checked for expiry at now first (sc-143994), so an expired one is named
+// beside the handshake it fails.
+func runBrokerConnectivity(device agent.Device, dialer tlsDialer, now time.Time) {
 	if err := device.ValidateBroker(); err != nil {
 		printResult(checkHubConfigured, false, "The MQTT broker settings are invalid: "+err.Error())
 		return
@@ -1101,6 +1109,10 @@ func runBrokerConnectivity(device agent.Device, dialer tlsDialer) {
 	} else {
 		dprintf("    Proxy: none\n")
 	}
+	certs, _ := device.BrokerCertificates()
+	reportCertificateExpiry(
+		checkHubBrokerCertificates, certs, now, "the agent cannot connect to the broker",
+	)
 	dprintf("    Testing %s... ", transport)
 	err = dialer.DialBroker(broker, cfg, via)
 	dprintln(okOrFailed(err == nil))
@@ -1383,11 +1395,12 @@ func runAllChecksWith(
 ) {
 	runCheckServiceStatus(ctx, params, target)
 	runCommandTest()
-	runConnectivityTestWith(target, dialer)
-	runEngineTestWith(target, dialer, time.Now())
+	now := time.Now()
+	runConnectivityTestWith(target, dialer, now)
+	runEngineTestWith(target, dialer, now)
 	runTempDirTest(target)
 	runHostInfo(ctx, params, target)
-	runFleetHealth(target)
+	runFleetHealth(target, now)
 }
 
 // ── Check 8: Fleet health ──
@@ -1396,15 +1409,21 @@ func runAllChecksWith(
 // the device twin (sc-129687), read from the file it leaves beside the
 // journal in the directory the agent was scanned from, so what the machine
 // says can be compared with what Rewst sees.
-func runFleetHealth(target agentInfo) {
+func runFleetHealth(target agentInfo, now time.Time) {
 	props, err := readHealthFileFrom(target.DataDir)
-	printFleetHealth(props, err, true)
+	printFleetHealth(props, err, true, now)
 }
 
 // printFleetHealth prints the Fleet Health section from a health file read
 // (props, err). withOutput false withholds each running command's last output
-// line: the diagnostic bundle carries no command output (sc-129690).
-func printFleetHealth(props *mqtt.ReportedProperties, err error, withOutput bool) {
+// line: the diagnostic bundle carries no command output (sc-129690). now is
+// what the certificates' days left are counted from.
+func printFleetHealth(
+	props *mqtt.ReportedProperties,
+	err error,
+	withOutput bool,
+	now time.Time,
+) {
 	printSection("Fleet Health")
 	if err != nil {
 		printResult(
@@ -1468,6 +1487,7 @@ func printFleetHealth(props *mqtt.ReportedProperties, err error, withOutput bool
 	}
 	printUpdateHealth(health.Update)
 	printLastUpdate(health.LastUpdate)
+	printCertificateHealth(health.Certificates, now)
 	if len(health.Plugins) == 0 {
 		dprintln("    plugins: none")
 	}

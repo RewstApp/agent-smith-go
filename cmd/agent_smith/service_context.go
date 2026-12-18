@@ -195,6 +195,15 @@ type serviceContext struct {
 	// cancelled_total beside the executor's count of the running ones.
 	commands        commandControl
 	cancelledQueued atomic.Int64
+	// certificates are the client and CA certificates the configuration
+	// holds (sc-143994; configuredCertificates), read once at start: only an
+	// install or --update changes them, and both restart the service. The
+	// health object and the expiry reminder read their dates against clock
+	// (nil is time.Now); certificateWait replaces the reminder's sleep (nil
+	// is sleepOrDone). clock and certificateWait are for tests.
+	certificates    []agent.Certificate
+	clock           func() time.Time
+	certificateWait func(ctx context.Context, d time.Duration) bool
 }
 
 // newServiceFlagSet builds the flag set for service mode, binding flags to the

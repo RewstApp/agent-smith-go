@@ -215,7 +215,7 @@ func TestRunConnectivityTest_DialsTheGenericBroker(t *testing.T) {
 	captureDiagnostic(t)
 	dialer := &mockTLSDialer{}
 	checks := recordChecks(func() {
-		runConnectivityTestWith(genericTarget(), dialer)
+		runConnectivityTestWith(genericTarget(), dialer, time.Now())
 	})
 
 	if len(dialer.calls) != 1 || dialer.calls[0] != "broker tls://broker.example:8883" {
@@ -239,7 +239,7 @@ func TestRunConnectivityTest_DialsTheGenericBroker(t *testing.T) {
 
 	dialer = &mockTLSDialer{brokerErr: errors.New("x509: certificate signed by unknown authority")}
 	checks = recordChecks(func() {
-		runConnectivityTestWith(genericTarget(), dialer)
+		runConnectivityTestWith(genericTarget(), dialer, time.Now())
 	})
 	failed := map[string]checkResult{}
 	for _, c := range checks {
@@ -257,7 +257,7 @@ func TestRunConnectivityTest_AnInvalidGenericBrokerIsNamed(t *testing.T) {
 	captureDiagnostic(t)
 	dialer := &mockTLSDialer{}
 	checks := recordChecks(func() {
-		runConnectivityTestWith(target, dialer)
+		runConnectivityTestWith(target, dialer, time.Now())
 	})
 	if len(dialer.calls) != 0 || len(checks) != 1 || checks[0].Name != checkHubConfigured ||
 		!strings.Contains(checks[0].Detail, "is not encrypted") {

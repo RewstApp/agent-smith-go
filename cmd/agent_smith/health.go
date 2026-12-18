@@ -78,6 +78,7 @@ func (svc *serviceContext) healthSnapshot(
 	h.Process = svc.processHealth(ctx, logger)
 	h.Update = svc.updateHealth()
 	h.LastUpdate = svc.lastUpdateHealth()
+	h.Certificates = certificateHealth(svc.certificates, svc.timeNow())
 	return h
 }
 

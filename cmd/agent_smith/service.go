@@ -492,6 +492,13 @@ func (svc *serviceContext) Execute(
 		logger.Info("Service stopped")
 	}()
 
+	// Certificate expiry (sc-143994): a certificate within 30 days of
+	// expiring, or expired, is named now, before the first connection, and
+	// once a day after, by a reminder that lives as long as the service so a
+	// reconnect never repeats it. Its stop joins it before the log closes.
+	svc.certificates = configuredCertificates(device)
+	defer svc.watchCertificates(ctx, logger)()
+
 	notifier, err := plugins.LoadNotifer(device.Plugins, logFile, logger)
 	if err != nil {
 		logger.Warn("Failed to load plugin", "error", err)

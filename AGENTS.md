@@ -205,6 +205,7 @@ Services run with appropriate system privileges to enable comprehensive system m
 - **Command Execution**: Success/failure status and execution time
 - **System Health**: Resource usage and service status
 - **Plugin Status**: Individual plugin health and error states
+- **Certificate Expiry**: A generic broker's client certificate and private CA, and the postback's `postback_ca_pem`, are warned about 30 days before they expire (log, the health object's `certificates`, `--diagnostic`), since an agent whose certificate expired can no longer receive the reinstall that replaces it
 
 ## Operational Modes
 

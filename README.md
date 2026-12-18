@@ -130,8 +130,8 @@ broker - Mosquitto, EMQX, HiveMQ, a cloud MQTT service - by answering with
 |---|---|
 | `mqtt_broker_url` | required. `tls://host:8883` (`ssl://` and `mqtts://` too) or `wss://host:443/path`, which goes through the outbound proxy the way IoT Hub's WebSocket does; a URL without a port gets the scheme's default. `tcp://` and `ws://` are refused unless `mqtt_allow_insecure` is `true`, since the password and every command would cross the network in the clear |
 | `mqtt_username`, `mqtt_password` | a login; set both or neither |
-| `mqtt_client_cert_pem`, `mqtt_client_key_pem` | a client certificate and its key, PEM, for mutual TLS; set both or neither. One of the two credentials is required, and both may be set |
-| `mqtt_ca_pem` | PEM certificates trusted on top of the system store, for a broker whose certificate a private CA issued. The broker's alone: the HTTPS postback has its own, `postback_ca_pem` (step 6) |
+| `mqtt_client_cert_pem`, `mqtt_client_key_pem` | a client certificate and its key, PEM, for mutual TLS; set both or neither. One of the two credentials is required, and both may be set. The certificate may be followed by its intermediates. Its expiry is watched: see "Certificate expiry" below |
+| `mqtt_ca_pem` | PEM certificates trusted on top of the system store, for a broker whose certificate a private CA issued. The broker's alone: the HTTPS postback has its own, `postback_ca_pem` (step 6). Their expiry is watched too |
 | `mqtt_command_topic` | the topic commands arrive on, default `agents/{device_id}/commands`; every `{device_id}` is replaced. Subscribed at `mqtt_qos` (default 1) |
 | `mqtt_results_topic` | optional, no default: the topic each command's result is **published** to instead of being POSTed (step 6), e.g. `agents/{device_id}/results`; every `{device_id}` is replaced. With it set, `rewst_engine_host` is not required. See "Results over the broker" below |
 | `mqtt_reported_topic` | the topic the agent keeps its **state** on, retained: version, release channel, fleet health and running commands; every `{device_id}` is replaced. Left out, the install writes the default, `agents/{device_id}/reported`. See "State and presence over the broker" below |
@@ -506,7 +506,9 @@ restarts the service.
 `--diagnostic` dials the broker the way the agent does - TLS checked against
 the system store and `mqtt_ca_pem`, with the client certificate, through the
 proxy for `wss://` - and reports it as `hub.broker`, with `hub.transport`
-naming the transport; IoT Hub's 8883 and 443 probes are not run.
+naming the transport; IoT Hub's 8883 and 443 probes are not run. Before the
+dial it reports the expiry of the client certificate and `mqtt_ca_pem` as
+`hub.broker_certificates` (see "Certificate expiry" below).
 
 **Proven end to end by** `hermetic-generic-broker`: the stub broker plays a
 generic broker that checks a username and password and delivers on
@@ -522,7 +524,79 @@ service is. It also sets runtime settings on the default topic: two valid
 ones are `applied` and an invalid worker count `rejected` in the state, the
 next document leaves that one out and it is `cleared`, and after a restart
 the same retained document is read again and changes nothing, with the values
-in `config.json`.
+in `config.json`. And it checks the expiry of the stub's CA (next section).
+
+#### Certificate expiry
+
+A client certificate or a private CA that has expired fails every TLS
+handshake that needs it, and an agent that cannot reach its broker cannot
+receive the command that would replace it: the only fix is to run the install
+again on the host (see "Switching an installed agent" above). mTLS client
+certificates are often issued for 90 days or less. So the agent reads the
+dates of the certificates in its configuration when the service starts
+(sc-143994) and warns **30 days** before one expires. The threshold is fixed.
+
+What is checked, by role - with `"broker": "mqtt"` only, since IoT Hub's SAS
+login holds no certificate, except the last row:
+
+| Role | Certificates |
+|---|---|
+| `client` | the first certificate in `mqtt_client_cert_pem`, the one the agent logs in with |
+| `client_intermediate` | each certificate after it in `mqtt_client_cert_pem`: they are sent with it on every handshake, and a broker that builds the chain through one refuses the login once it has expired |
+| `broker_ca` | each certificate in `mqtt_ca_pem` |
+| `postback_ca` | each certificate in `postback_ca_pem` (step 6), **on either broker**, while results are posted over HTTPS; not with `mqtt_results_topic`, which posts nothing |
+
+The system trust store is not checked: the operating system renews it. A
+value the agent cannot use is not checked either: it is already an Error of
+its own (`Failed to create client options` for the broker's, `Ignoring the
+configured postback_ca_pem` for the postback's).
+
+**The log** names each certificate that needs attention, at start - before
+the first connection - and again once a day for as long as it does:
+
+```
+2026-12-17T12:00:00.000Z [WARN]  agent_smith: client certificate CN=web-01-device expires 2027-01-16T10:00:00Z (in 29 days): field=mqtt_client_cert_pem not_after=2027-01-16T10:00:00Z rotate="run the install again with the new certificate"
+2027-01-18T12:00:00.000Z [ERROR] agent_smith: broker CA certificate CN=Fleet CA expired 2027-01-16T10:00:00Z (2 days ago): field=mqtt_ca_pem not_after=2027-01-16T10:00:00Z rotate="run the install again with the new certificate"
+```
+
+| Line | When |
+|---|---|
+| Warn `expires <not_after> (in N days)` | 30 days or fewer are left; N is whole days, rounded down, and `less than a day` on the last one |
+| Warn `is not valid until <not_before>; check the system clock` | the certificate's validity has not begun by the host's clock. A TLS check refuses it until then, as it refuses an expired one, but there is nothing to replace |
+| Warn `expired <not_after> (N days ago); <field> holds another that is still valid` | a CA has expired beside another in the same field (`mqtt_ca_pem` or `postback_ca_pem`) that is valid: what a CA rotation leaves in a bundle. The TLS check passes over an expired CA and builds the chain through the valid one, so nothing fails; remove it at the next install |
+| Error `expired <not_after> (N days ago)` | it has expired and nothing takes its place: the client certificate or an intermediate, which are presented as they are, or a CA field with no valid certificate left |
+
+`not_after` is the certificate's expiry in UTC. A certificate that reaches
+the threshold or expires while the service runs is logged within the hour,
+without waiting for the day to pass. A reconnect never repeats a line, and the
+day is measured on the wall clock, which a host's sleep does not stop. For the
+postback's CA, `rotate` says `run --update --postback-ca-file with the new
+CA`; an expired postback CA stops results reaching your server, not commands
+reaching the agent.
+
+**Elsewhere:** the health object's `certificates` list, in the state on
+`mqtt_reported_topic` (or IoT Hub's twin, for `postback_ca_pem`) and in
+`health.json` (see "Fleet Health in the Device Twin"); `--diagnostic`'s
+`hub.broker_certificates` and `engine.postback_ca_expiry` checks, which fail
+once a certificate has expired with nothing to take its place, and the Fleet
+Health line `certificates: 2, the earliest: client certificate CN=web-01-device
+expires ...` (see "Scripting the diagnostic"); and the support bundle, which
+carries both.
+
+**Replacing a certificate:** issue the new one before the old one expires and
+run the install again against your endpoint with it; `--update` keeps the
+broker settings as they are. A postback CA can be replaced with `--update
+--postback-ca-file` instead. To move to a new CA without a moment where the
+agent and the broker disagree, give `mqtt_ca_pem` both the old and the new
+CA, move the broker's certificate to the new one, and drop the old CA at a
+later install: the agent warns about the old one once it expires and keeps
+connecting through the new one.
+
+**Proven end to end by** `hermetic-generic-broker`: the stub broker's CA is
+the configuration's `mqtt_ca_pem`, and `--diagnostic --json` reports
+`hub.broker_certificates` passing with that CA's expiry date, read from the
+CA file - with or without the warning, since the stub mints its CA for 30
+days - while the retained state lists it as `broker_ca`.
 
 ### 1. Install against your endpoint
 
@@ -841,6 +915,11 @@ file, which wins over the endpoint's value at install:
   the postback against the system trust store alone`), and `--diagnostic`
   reports it as `engine.postback_ca`. A valid one is named at start: `The
   postback trusts postback_ca_pem on top of the system trust store`.
+- Its certificates' expiry is watched like a broker's: a Warn 30 days ahead
+  and an Error once the field holds no valid certificate, in the health
+  object's `certificates` list and as `engine.postback_ca_expiry` in
+  `--diagnostic` (sc-143994; see "Certificate expiry" under "Or: your own MQTT
+  broker").
 - It is not a device-twin setting. Changing it restarts the service, like
   every `--update`. `--verify-update` waits for the agent to subscribe, not
   for a postback, so a wrong CA passes it: run `--diagnostic` afterwards. A
@@ -1189,8 +1268,10 @@ are stable:
 | `hub.proxy_443` | The same on 443 through the proxy in effect, when one applies (**advisory**) | `host`, `proxy` (credentials masked), `proxy_source` |
 | `hub.transport` | One of those paths is the one the agent would use, in its own order | `transport` |
 | `hub.broker` | A generic MQTT broker only (sc-139471), instead of the three above: the connection `mqtt_broker_url` names, TLS checked against the system store and `mqtt_ca_pem` with the client certificate (**advisory**; `hub.transport` is the verdict) | `broker` (credentials masked), `transport`, `error` |
+| `hub.broker_certificates` | A generic MQTT broker with `mqtt_client_cert_pem` or `mqtt_ca_pem` only, once its settings are valid (an invalid one is `hub.configured`'s failure) (sc-143994; reported before the probe, whether or not it connects): no certificate the connection is made with has expired with nothing to take its place (see "Certificate expiry"). It passes with each certificate's expiry in `detail`; with one 30 days or fewer from expiry, not yet valid, or an expired CA beside a valid one, it still passes, `detail` starts `Warning:` and `warning` is `true`; it fails once one has expired with nothing to take its place, and `detail` starts `Expired:`. **Not advisory** | `certificates` (each with `subject`, `role`, `field`, `not_after`, `expired`, `status` - `valid`, `expiring`, `not_yet_valid`, `superseded` or `expired` - and `days_left`, whole days rounded toward zero, so `0` on the last day and on the first day after expiry and negative after that), `warning` |
 | `engine.configured`, `engine.proxy_url` | As for the hub, for `rewst_engine_host` | |
 | `engine.postback_ca` | Only reported when it fails: the saved `postback_ca_pem` is invalid and ignored (sc-143993) | |
+| `engine.postback_ca_expiry` | `hub.broker_certificates` for the certificates in a valid `postback_ca_pem` (sc-143994), on either broker, while results are posted over HTTPS; not reported without the field, for an invalid one (`engine.postback_ca` is), or with `mqtt_results_topic`. **Not advisory** | as `hub.broker_certificates` |
 | `engine.direct`, `engine.proxy` | A TLS handshake to the engine host, directly and through the proxy, checked against the system trust store and `postback_ca_pem` as the postback is (**advisory**) | `host`, and for the proxy `proxy`, `proxy_source` |
 | `engine.reachable` | A `HEAD` along the path the postback client would take, with the same trust, gets any answer: the postback URL for the post id `diagnostic`, Rewst's path or the `postback_url` template's | `url` (credentials masked), `via`, `status` |
 | `engine.results_topic` | Only with `mqtt_results_topic` (sc-143991), **advisory**: passes naming the topic results are published to, and then stands in for `engine.configured` through `engine.reachable`, which are not run (the broker check covers the path; nothing is published). Fails only to say a saved topic is invalid and ignored, and the HTTPS checks then run as usual | `topic` |
@@ -1224,7 +1305,10 @@ asserts the exit is `0`, the document's `ok` agrees, `hub.proxy_443`,
 `hub.transport`, `engine.proxy` and `engine.reachable` pass, `hub.direct_8883`
 fails (as an advisory result), and the proxy password appears on neither
 stdout nor stderr (`hermetic-assert-diagnostic-json`, driven by
-`test/hermeticscripts` against a fake).
+`test/hermeticscripts` against a fake). `hermetic-generic-broker` runs it
+too: `hub.broker`, `hub.transport` and `hub.broker_certificates` pass, and
+the last one's `detail` names the stub broker's CA expiry, which the script
+reads from the CA file (sc-143994).
 
 ### Example output
 
@@ -2423,7 +2507,8 @@ broker").
   "process":  { "rss_bytes": 31457280, "cpu_seconds": 41.27, "goroutines": 38, "threads": 14, "open_files": 19 },
   "update":   { "available": true, "version": "v1.11.0", "window": "22:00-04:00",
                 "window_opens_at": "2026-11-20T22:00:00+08:00", "checked_at": "2026-11-20T06:12:09Z" },
-  "last_update": { "from": "v1.10.0", "to": "v1.10.1", "at": "2026-11-18T22:03:41Z", "outcome": "updated", "trigger": "auto" }
+  "last_update": { "from": "v1.10.0", "to": "v1.10.1", "at": "2026-11-18T22:03:41Z", "outcome": "updated", "trigger": "auto" },
+  "certificates": [ { "subject": "CN=Results CA", "role": "postback_ca", "not_after": "2027-03-01T00:00:00Z", "expired": false } ]
 }
 ```
 
@@ -2502,6 +2587,24 @@ been recorded on the endpoint, and a change to it is a change the reporter
 publishes. See "Rolling back a failed update". `--diagnostic`'s Fleet Health
 prints it as `last update: <from> -> <to> outcome=... trigger=... at=...
 reason="..."`.
+
+`certificates` (sc-143994) lists the client and CA certificates in the
+configuration, as "Certificate expiry" (under "Or: your own MQTT broker")
+describes: each one's `subject`, its `role`, its `not_after` (RFC 3339, UTC)
+and whether it has `expired`, plus `not_yet_valid: true` while its validity
+has not begun by the agent's clock. The `client`, `client_intermediate` and
+`broker_ca` entries appear **only with a generic broker** (`"broker":
+"mqtt"`), whose state is on `mqtt_reported_topic`; a `postback_ca` entry
+appears on either broker, IoT Hub's twin included, while results are posted
+over HTTPS. The list is always sent, `[]` when there is no certificate, so
+the twin, which merges what it is sent, drops a list an earlier configuration
+left there. It changes only when an entry does - a certificate expiring, or
+its validity beginning - which the reporter publishes once; the days left are
+the reader's to count from `not_after`, so the days passing publish nothing
+and leave `health.json` alone. `--diagnostic`'s Fleet Health prints how many
+the last report listed and the one that expires first, its days counted when
+the diagnostic runs: `certificates: 1, the earliest: postback CA certificate
+CN=Results CA expires 2027-03-01T00:00:00Z (in 73 days)`.
 
 The object is published after every successful subscribe and then re-checked
 every `health_report_interval_seconds` (default 60; `--health-report-interval-seconds`
@@ -3419,7 +3522,7 @@ A unit test may not synchronise with a goroutine, or assert that nothing happene
 
 #### Bounding the e2e jobs
 
-The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-postback-ca` (a results server behind a private CA: the result refused and spooled without `postback_ca_pem`, delivered with it, and `--diagnostic --json`'s engine checks either way, sc-143993), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688; `syslog` turned on and a command's completion found in the system log, sc-139470) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; and the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996) and `hermetic-generic-broker` (a generic MQTT broker as the gateway: a command over its topic, a refused login logged without the password, sc-139471; the agent's state and presence retained on their default topics, with the last will when the connection is cut and `stopped` after a clean stop, sc-143992; runtime settings applied, rejected and cleared from the retained document and unchanged by a restart, sc-143995) and `hermetic-results-topic` (results published to the generic broker's `mqtt_results_topic` instead of posted: one on the topic in its envelope with no postback, and one spooled while the device was off the broker and published by the flush once it was back, sc-143991; a refused command subscription logged, shown in the presence and retried, with a command run once the broker grants it, sc-149475); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks, release channels and the rollback of a failed update, startup sweeps, event log forwarding across restarts on Windows, the install refused for a configuration without a `device_id`, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
+The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-postback-ca` (a results server behind a private CA: the result refused and spooled without `postback_ca_pem`, delivered with it, and `--diagnostic --json`'s engine checks either way, sc-143993), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688; `syslog` turned on and a command's completion found in the system log, sc-139470) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; and the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996) and `hermetic-generic-broker` (a generic MQTT broker as the gateway: a command over its topic, a refused login logged without the password, sc-139471; the agent's state and presence retained on their default topics, with the last will when the connection is cut and `stopped` after a clean stop, sc-143992; runtime settings applied, rejected and cleared from the retained document and unchanged by a restart, sc-143995; `--diagnostic --json`'s `hub.broker_certificates` passing with the stub CA's expiry and the CA listed in the retained state's `health.certificates`, sc-143994) and `hermetic-results-topic` (results published to the generic broker's `mqtt_results_topic` instead of posted: one on the topic in its envelope with no postback, and one spooled while the device was off the broker and published by the flush once it was back, sc-143991; a refused command subscription logged, shown in the presence and retried, with a command run once the broker grants it, sc-149475); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks, release channels and the rollback of a failed update, startup sweeps, event log forwarding across restarts on Windows, the install refused for a configuration without a `device_id`, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
 
 #### Go e2e scenarios (`test/e2e`)
 

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/RewstApp/agent-smith-go/internal/agent"
@@ -219,6 +220,28 @@ type Health struct {
 	// rolled back to the previous release, or still waiting. nil until an
 	// auto-update has been recorded on this endpoint.
 	LastUpdate *LastUpdateHealth `json:"last_update,omitempty"`
+	// Certificates are the client and CA certificates the configuration
+	// holds (sc-143994): a generic broker's mqtt_client_cert_pem (its leaf
+	// and any intermediates) and mqtt_ca_pem, and postback_ca_pem while
+	// results are posted over HTTPS. Always sent, empty when there are none,
+	// so a list an earlier configuration left in the device twin, which
+	// merges what it is sent, is cleared. Each entry is a fact that changes
+	// once (expired, not yet valid); the days left are the reader's to
+	// derive from not_after, so the passing of days causes no publish. nil
+	// in a health file an older agent wrote.
+	Certificates []CertificateHealth `json:"certificates"`
+}
+
+// CertificateHealth is one certificate in the health object's certificates
+// list: its subject, its role (client, client_intermediate, broker_ca or
+// postback_ca), its expiry in RFC 3339 UTC, whether it has expired, and
+// whether its validity has yet to begin by the agent's clock.
+type CertificateHealth struct {
+	Subject     string `json:"subject"`
+	Role        string `json:"role"`
+	NotAfter    string `json:"not_after"`
+	Expired     bool   `json:"expired"`
+	NotYetValid bool   `json:"not_yet_valid,omitempty"`
 }
 
 // LastUpdateHealth is the record of the last verified update: the versions
@@ -338,6 +361,7 @@ func (h *Health) Same(other *Health) bool {
 		h.Commands != other.Commands ||
 		!sameUpdate(h.Update, other.Update) ||
 		!sameLastUpdate(h.LastUpdate, other.LastUpdate) ||
+		!slices.Equal(h.Certificates, other.Certificates) ||
 		len(h.Plugins) != len(other.Plugins) {
 		return false
 	}

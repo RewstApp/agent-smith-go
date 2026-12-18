@@ -2,6 +2,7 @@ package agent
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/url"
@@ -413,23 +414,73 @@ func (d Device) GenericBrokerURL() (*url.URL, error) {
 // TLS 1.2 or later, the system's trust store plus mqtt_ca_pem, and the client
 // certificate when one is set.
 func (d Device) MqttTLSConfig() (*tls.Config, error) {
+	cfg, _, err := d.mqttTLS()
+	return cfg, err
+}
+
+// BrokerCertificates lists the certificates a generic broker's TLS
+// configuration is built from, for the expiry check (sc-143994): the client
+// certificate's leaf, the intermediates mqtt_client_cert_pem carries after it
+// (they are sent with it on every handshake), then every certificate in
+// mqtt_ca_pem - from the parse MqttTLSConfig builds the connection from. Empty
+// on IoT Hub, whose SAS login holds no certificate; MqttTLSConfig's error for
+// material it refuses.
+func (d Device) BrokerCertificates() ([]Certificate, error) {
+	if !d.GenericBroker() {
+		return nil, nil
+	}
+	_, certs, err := d.mqttTLS()
+	return certs, err
+}
+
+// mqttTLS is MqttTLSConfig and the certificates it holds, client first.
+func (d Device) mqttTLS() (*tls.Config, []Certificate, error) {
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	var cas []Certificate
 
 	if d.MqttCAPEM != "" {
-		pool, err := systemPoolWith("mqtt_ca_pem", d.MqttCAPEM)
-		if err != nil {
-			return nil, err
+		parsed := pemCertificates(d.MqttCAPEM)
+		if len(parsed) == 0 {
+			return nil, nil, errors.New(mqttCAPEMKey + " holds no PEM certificate")
 		}
-		cfg.RootCAs = pool
+		cfg.RootCAs = systemPoolWith(parsed)
+		for _, ca := range parsed {
+			cas = append(cas, certificateOf(CertificateRoleBrokerCA, ca))
+		}
 	}
 
+	var client []Certificate
 	if d.MqttClientCertPEM != "" || d.MqttClientKeyPEM != "" {
 		pair, err := tls.X509KeyPair([]byte(d.MqttClientCertPEM), []byte(d.MqttClientKeyPEM))
 		if err != nil {
-			return nil, fmt.Errorf("mqtt_client_cert_pem and mqtt_client_key_pem: %w", err)
+			return nil, nil, fmt.Errorf("mqtt_client_cert_pem and mqtt_client_key_pem: %w", err)
 		}
 		cfg.Certificates = []tls.Certificate{pair}
+		client = clientCertificates(pair)
 	}
 
-	return cfg, nil
+	return cfg, append(client, cas...), nil
+}
+
+// clientCertificates is the leaf of a client certificate pair and the
+// intermediates after it. X509KeyPair has parsed the leaf already, to match
+// it with the key; an intermediate that does not parse is left out here, as
+// the broker would refuse it at the handshake whatever its dates.
+func clientCertificates(pair tls.Certificate) []Certificate {
+	var certs []Certificate
+	leaf := pair.Leaf
+	if leaf == nil && len(pair.Certificate) > 0 {
+		leaf, _ = x509.ParseCertificate(pair.Certificate[0])
+	}
+	if leaf != nil {
+		certs = append(certs, certificateOf(CertificateRoleClient, leaf))
+	}
+	for i := 1; i < len(pair.Certificate); i++ {
+		cert, err := x509.ParseCertificate(pair.Certificate[i])
+		if err != nil {
+			continue
+		}
+		certs = append(certs, certificateOf(CertificateRoleClientIntermediate, cert))
+	}
+	return certs
 }
