@@ -1177,9 +1177,14 @@ func TestFlushPostbackSpool_ThrottledWaitEndsWithTheCycle(t *testing.T) {
 		)
 	}()
 
-	// The throttled attempt lands first; then the flush is waiting.
+	// The throttled attempt lands first; then the flush is waiting. The cycle
+	// ends only once the flush has read the 429 and recorded the pause: the
+	// server seeing the request is not enough, since a cycle that ends before
+	// the answer is read never learns of a pause and rightly records none
+	// (sc-150915). A flush that never records one runs out the wait and fails
+	// on the pause below.
 	deadline := time.Now().Add(5 * time.Second)
-	for len(srv.seen()) == 0 && time.Now().Before(deadline) {
+	for svc.spool.health().NextAttemptAt == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond) // sleep-ok: poll interval
 	}
 	cancel()
