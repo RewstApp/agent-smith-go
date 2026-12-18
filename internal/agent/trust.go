@@ -5,24 +5,46 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"regexp"
 	"strings"
 )
 
-// systemPoolWith is the system's trust store plus the PEM certificates in
-// value, the configuration field called key. It is how a private CA is
-// trusted for one connection - mqtt_ca_pem for the broker, postback_ca_pem
-// for the postback - without installing it machine-wide.
-func systemPoolWith(key, value string) (*x509.CertPool, error) {
+// systemPoolWith is the system's trust store plus certs, parsed from a
+// configuration field by pemCertificates. It is how a private CA is trusted
+// for one connection - mqtt_ca_pem for the broker, postback_ca_pem for the
+// postback - without installing it machine-wide.
+func systemPoolWith(certs []*x509.Certificate) *x509.CertPool {
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
 	}
-	if !pool.AppendCertsFromPEM([]byte(value)) {
-		return nil, fmt.Errorf("%s holds no PEM certificate", key)
+	for _, cert := range certs {
+		pool.AddCert(cert)
 	}
-	return pool, nil
+	return pool
+}
+
+// pemCertificates parses the certificates in a PEM value by the rule
+// x509.CertPool.AppendCertsFromPEM reads a pool by: a block of type
+// CERTIFICATE, without headers, that parses; any other block is skipped. The
+// trust pool and the expiry check (sc-143994) are built from this one parse,
+// so the certificates checked are the ones trusted.
+func pemCertificates(value string) []*x509.Certificate {
+	var certs []*x509.Certificate
+	for rest := []byte(value); ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			return certs
+		}
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		certs = append(certs, cert)
+	}
 }
 
 const (
@@ -53,36 +75,33 @@ func HoldsPrivateKey(value string) bool {
 // is refused, and so is one with a private key in it, whatever else it holds:
 // the field is not a credential, so it is logged and bundled as it is.
 func NormalizePostbackCA(value string) (normalized string, leftOut int, err error) {
+	normalized, _, leftOut, err = normalizePostbackCA(value)
+	return normalized, leftOut, err
+}
+
+// normalizePostbackCA is NormalizePostbackCA with the certificates it kept,
+// parsed.
+func normalizePostbackCA(
+	value string,
+) (normalized string, certs []*x509.Certificate, leftOut int, err error) {
 	value = strings.TrimSpace(strings.ReplaceAll(value, utf8BOM, ""))
 	if value == "" {
-		return "", 0, nil
+		return "", nil, 0, nil
 	}
 	if HoldsPrivateKey(value) {
-		return "", 0, errors.New(
+		return "", nil, 0, errors.New(
 			postbackCAPEMKey + " holds a private key: give only the CA's certificate",
 		)
 	}
+	certs = pemCertificates(value)
+	if len(certs) == 0 {
+		return "", nil, 0, errors.New(postbackCAPEMKey + " holds no PEM certificate")
+	}
 	var kept bytes.Buffer
-	certificates := 0
-	for rest := []byte(value); ; {
-		var block *pem.Block
-		if block, rest = pem.Decode(rest); block == nil {
-			break
-		}
-		// The rule AppendCertsFromPEM reads a pool by.
-		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
-			continue
-		}
-		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-			continue
-		}
-		kept.Write(pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: block.Bytes}))
-		certificates++
+	for _, cert := range certs {
+		kept.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
 	}
-	if certificates == 0 {
-		return "", 0, errors.New(postbackCAPEMKey + " holds no PEM certificate")
-	}
-	return kept.String(), strings.Count(value, pemBegin) - certificates, nil
+	return kept.String(), certs, strings.Count(value, pemBegin) - len(certs), nil
 }
 
 // PostbackRootCAs is what the postback verifies the server it posts to
@@ -90,9 +109,33 @@ func NormalizePostbackCA(value string) (normalized string, leftOut int, err erro
 // store alone - when the field is empty. Install refuses a value that is an
 // error here; the service ignores a saved one, and so does --diagnostic.
 func (d Device) PostbackRootCAs() (*x509.CertPool, error) {
-	ca, _, err := NormalizePostbackCA(d.PostbackCAPEM)
-	if err != nil || ca == "" {
+	pool, _, err := d.postbackTrust()
+	return pool, err
+}
+
+// PostbackCertificates lists the certificates postback_ca_pem holds, for the
+// expiry check (sc-143994), from the parse PostbackRootCAs trusts them by:
+// empty when the field is, and PostbackRootCAs's error for a value it
+// refuses.
+func (d Device) PostbackCertificates() ([]Certificate, error) {
+	_, certs, err := d.postbackTrust()
+	if err != nil {
 		return nil, err
 	}
-	return systemPoolWith(postbackCAPEMKey, ca)
+	out := make([]Certificate, 0, len(certs))
+	for _, cert := range certs {
+		out = append(out, certificateOf(CertificateRolePostbackCA, cert))
+	}
+	return out, nil
+}
+
+// postbackTrust is the postback's trust pool and the certificates of
+// postback_ca_pem it adds to the system store; nil and none when the field is
+// empty.
+func (d Device) postbackTrust() (*x509.CertPool, []*x509.Certificate, error) {
+	_, certs, _, err := normalizePostbackCA(d.PostbackCAPEM)
+	if err != nil || len(certs) == 0 {
+		return nil, nil, err
+	}
+	return systemPoolWith(certs), certs, nil
 }

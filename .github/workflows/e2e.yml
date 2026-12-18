@@ -2279,6 +2279,10 @@ jobs:
   # are acknowledged in the retained state, the one the next document leaves
   # out is cleared, and after a restart the same document is read again and
   # changes nothing, with config.json holding its values.
+  #
+  # The stub broker's CA is the configuration's mqtt_ca_pem, so --diagnostic
+  # --json reports its expiry as hub.broker_certificates and the retained
+  # state lists it under health.certificates (sc-143994).
   hermetic-generic-broker:
     permissions:
       contents: read
@@ -2353,6 +2357,39 @@ jobs:
           TOPIC: agents/${{ steps.setup.outputs.device_id }}/status
           PROPERTY: online
           EXPECTED: "True"
+          TIMEOUT_SECONDS: "60"
+
+      # Certificate expiry (sc-143994): the stub CA is mqtt_ca_pem. It is
+      # minted for 30 days, on the warning threshold, so the check is asserted
+      # to pass - with or without its warning - and to name the CA's expiry,
+      # read from the CA file itself.
+      - name: Assert --diagnostic --json reports the broker CA's expiry
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-diagnostic-json
+        env:
+          AGENT_BINARY: ${{ github.workspace }}/dist/${{ matrix.binary }}
+          ORG_ID: ${{ vars.IT_ORG_ID }}
+          EXPECT_EXIT: "0"
+          CHECKS: |-
+            hub.broker=true
+            hub.broker_certificates=true
+            hub.transport=true
+            fleet_health.report=true
+          DETAIL_NOT_AFTER: hub.broker_certificates=${{ steps.setup.outputs.ca_file }}
+          ABSENT: ${{ steps.setup.outputs.generic_password }}
+
+      - name: Assert the retained state lists the broker CA
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          TOPIC: agents/${{ steps.setup.outputs.device_id }}/reported
+          PROPERTY: health.certificates[0].role
+          EXPECTED: broker_ca
           TIMEOUT_SECONDS: "60"
 
       - name: Send a command over the generic broker

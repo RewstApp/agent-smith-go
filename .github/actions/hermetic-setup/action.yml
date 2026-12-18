@@ -105,6 +105,12 @@ outputs:
   private_ca_file:
     description: "Path of that CA's certificate PEM (private_postback only)"
     value: ${{ steps.broker.outputs.private_ca_file }}
+  ca_file:
+    description: >-
+      Path of the stub broker's CA certificate PEM: the CA a generic broker
+      configuration carries as mqtt_ca_pem, whose expiry --diagnostic reports
+      (sc-143994)
+    value: ${{ steps.broker.outputs.ca_file }}
   host:
     description: "Stub broker host"
     value: ${{ steps.broker.outputs.host }}

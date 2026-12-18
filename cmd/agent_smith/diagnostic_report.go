@@ -38,13 +38,22 @@ const (
 	// checkHubBroker is the one probe of a generic MQTT broker (sc-139471):
 	// the connection mqtt_broker_url names, TLS verified against the system
 	// store plus mqtt_ca_pem, with the client certificate.
-	checkHubBroker        = "hub.broker"
-	checkEngineConfigured = "engine.configured"
-	checkEngineProxyURL   = "engine.proxy_url"
-	checkEnginePostbackCA = "engine.postback_ca"
-	checkEngineDirect     = "engine.direct"
-	checkEngineProxy      = "engine.proxy"
-	checkEngineReachable  = "engine.reachable"
+	checkHubBroker = "hub.broker"
+	// checkHubBrokerCertificates is the expiry of the certificates a generic
+	// broker's connection is made with (sc-143994): mqtt_client_cert_pem's
+	// leaf and intermediates, and mqtt_ca_pem. Not advisory: an expired one
+	// fails the connection whatever the probe found.
+	checkHubBrokerCertificates = "hub.broker_certificates"
+	checkEngineConfigured      = "engine.configured"
+	checkEngineProxyURL        = "engine.proxy_url"
+	checkEnginePostbackCA      = "engine.postback_ca"
+	// checkEnginePostbackCAExpiry is the expiry of the certificates in
+	// postback_ca_pem (sc-143994), on either broker, while results are
+	// posted over HTTPS.
+	checkEnginePostbackCAExpiry = "engine.postback_ca_expiry"
+	checkEngineDirect           = "engine.direct"
+	checkEngineProxy            = "engine.proxy"
+	checkEngineReachable        = "engine.reachable"
 	// checkEngineResultsTopic replaces the engine probes when results are
 	// published to the broker's mqtt_results_topic (sc-143991); advisory,
 	// failing only to say a saved topic is invalid and ignored.
@@ -215,11 +224,11 @@ func runReportSections(
 	printConfigCheck(configErr)
 	runCheckServiceStatus(ctx, params, target)
 	runCommandTest()
-	runConnectivityTestWith(target, dialer)
+	runConnectivityTestWith(target, dialer, now)
 	runEngineTestWith(target, dialer, now)
 	runTempDirTest(target)
 	props, err := readHealthFileFrom(target.DataDir)
-	printFleetHealth(props, err, false)
+	printFleetHealth(props, err, false, now)
 	if err != nil {
 		return nil
 	}

@@ -437,12 +437,12 @@ func TestRunCheckServiceStatus_StoppedService(t *testing.T) {
 // ── runConnectivityTestWith ───────────────────────────────────────────────────
 
 func TestRunConnectivityTest_NoConfig(t *testing.T) {
-	runConnectivityTestWith(agentInfo{OrgId: "org-1"}, &mockTLSDialer{})
+	runConnectivityTestWith(agentInfo{OrgId: "org-1"}, &mockTLSDialer{}, time.Now())
 }
 
 func TestRunConnectivityTest_EmptyHost(t *testing.T) {
 	target := agentInfo{OrgId: "org-1", Device: &agent.Device{AzureIotHubHost: ""}}
-	runConnectivityTestWith(target, &mockTLSDialer{})
+	runConnectivityTestWith(target, &mockTLSDialer{}, time.Now())
 }
 
 func TestRunConnectivityTest_BothFail(t *testing.T) {
@@ -452,7 +452,7 @@ func TestRunConnectivityTest_BothFail(t *testing.T) {
 		OrgId:  "org-1",
 		Device: &agent.Device{AzureIotHubHost: "hub.example.com"},
 	}
-	runConnectivityTestWith(target, dialer)
+	runConnectivityTestWith(target, dialer, time.Now())
 	if len(dialer.calls) != 2 {
 		t.Errorf("expected 2 dial attempts, got %d", len(dialer.calls))
 	}
@@ -465,7 +465,7 @@ func TestRunConnectivityTest_BothSucceed(t *testing.T) {
 		OrgId:  "org-1",
 		Device: &agent.Device{AzureIotHubHost: "hub.example.com"},
 	}
-	runConnectivityTestWith(target, dialer)
+	runConnectivityTestWith(target, dialer, time.Now())
 	if len(dialer.calls) != 2 {
 		t.Errorf("expected 2 dial attempts, got %d", len(dialer.calls))
 	}
@@ -1564,7 +1564,7 @@ func TestPrintFleetHealth_ShowsTheProcessUsage(t *testing.T) {
 		props := &mqtt.ReportedProperties{Health: &mqtt.Health{
 			ReportedAt: "2026-11-19T12:00:00Z", Process: tc.process,
 		}}
-		printFleetHealth(props, nil, false)
+		printFleetHealth(props, nil, false, time.Now())
 		if !strings.Contains(sections.String(), tc.want) {
 			t.Errorf("%s: want %q in:\n%s", tc.name, tc.want, sections.String())
 		}
@@ -1654,7 +1654,7 @@ func TestPrintLastUpdate(t *testing.T) {
 	sections, _ := captureDiagnostic(t)
 	printFleetHealth(&mqtt.ReportedProperties{Health: &mqtt.Health{
 		LastUpdate: &mqtt.LastUpdateHealth{From: "v1", To: "v2", Outcome: "rolled_back"},
-	}}, nil, false)
+	}}, nil, false, time.Now())
 	if !strings.Contains(sections.String(), "last update: v1 -> v2 outcome=rolled_back") {
 		t.Errorf("Fleet Health lacks the last update:\n%s", sections.String())
 	}
