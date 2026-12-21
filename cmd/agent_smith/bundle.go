@@ -379,11 +379,17 @@ func redactConfig(raw []byte) ([]byte, []string, error) {
 		}
 		doc["postback_url"] = agent.RedactPostbackURL(raw)
 	}
-	// postback_ca_pem (sc-143993) is certificates and is shown. Install and
-	// --update refuse one with a private key in it, so only a config.json
-	// edited by hand can hold one.
-	if raw, ok := doc["postback_ca_pem"].(string); ok && agent.HoldsPrivateKey(raw) {
-		doc["postback_ca_pem"] = bundleRedacted
+	// The certificate fields - postback_ca_pem (sc-143993), mqtt_ca_pem and
+	// mqtt_client_cert_pem - are shown, unless one holds a private key.
+	// Install refuses that in each of them (sc-151164), but a config.json
+	// written before it did, or edited by hand, may still hold one: the field
+	// is withheld whole, and its keys are scrubbed from every other entry
+	// like the credentials.
+	for _, key := range agent.CertificateConfigKeys {
+		if raw, ok := doc[key].(string); ok && agent.HoldsPrivateKey(raw) {
+			secrets = append(secrets, agent.PrivateKeyBlocks(raw)...)
+			doc[key] = bundleRedacted
+		}
 	}
 	out, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

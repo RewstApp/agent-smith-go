@@ -57,7 +57,9 @@ type Device struct {
 	MqttClientCertPEM string `json:"mqtt_client_cert_pem,omitempty"`
 	MqttClientKeyPEM  string `json:"mqtt_client_key_pem,omitempty"`
 	// MqttCAPEM is a PEM bundle trusted on top of the system store, for a
-	// broker whose certificate a private CA issued.
+	// broker whose certificate a private CA issued. It and MqttClientCertPEM
+	// are certificates, not credentials; install refuses a private key in
+	// either (MisplacedPrivateKeys).
 	MqttCAPEM string `json:"mqtt_ca_pem,omitempty"`
 	// MqttCommandTopic is the topic commands arrive on; {device_id} is
 	// substituted. Empty selects DefaultMqttCommandTopic.
@@ -324,10 +326,15 @@ const (
 )
 
 // Redacted is the device configuration as it may be written to a log: every
-// SecretConfigKeys value that is set replaced by RedactedValue and the proxy
-// and generic broker URLs' credentials masked (utils.RedactURL). The receiver is a copy, so the
+// SecretConfigKeys value that is set replaced by RedactedValue, the proxy
+// and generic broker URLs' credentials masked (utils.RedactURL), and a
+// certificate field (CertificateConfigKeys) that holds a private key replaced
+// by RedactedValue too (sc-151164). The receiver is a copy, so the
 // configuration itself keeps its credentials.
 func (d Device) Redacted() Device {
+	d.PostbackCAPEM = maskedIfPrivateKey(d.PostbackCAPEM)
+	d.MqttCAPEM = maskedIfPrivateKey(d.MqttCAPEM)
+	d.MqttClientCertPEM = maskedIfPrivateKey(d.MqttClientCertPEM)
 	if d.SharedAccessKey != "" {
 		d.SharedAccessKey = RedactedValue
 	}

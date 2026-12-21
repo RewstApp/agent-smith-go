@@ -145,3 +145,34 @@ func TestPostbackCAIsNotASecret(t *testing.T) {
 		}
 	}
 }
+
+// The keys in a value are returned exactly as written, each block whole, so
+// the bundle can scrub them; a block with no END line runs to the end
+// (sc-151164).
+func TestPrivateKeyBlocks(t *testing.T) {
+	cert, ecKey := testPEM(t)
+	pkcs8 := "-----BEGIN PRIVATE KEY-----\r\nAAAA\r\nBBBB\r\n-----END PRIVATE KEY-----\r\n"
+	encrypted := "-----BEGIN ENCRYPTED PRIVATE KEY-----\nCCCC\n-----END ENCRYPTED PRIVATE KEY-----"
+	cut := "-----BEGIN RSA PRIVATE KEY-----\nDDDD\nEEEE"
+	for _, tc := range []struct {
+		name, value string
+		want        []string
+	}{
+		{"certificates only", cert + cert, nil},
+		{"nothing", "", nil},
+		{"an EC key after a certificate", cert + ecKey, []string{strings.TrimSuffix(ecKey, "\n")}},
+		{
+			"three keys around a certificate",
+			"text " + pkcs8 + cert + encrypted + "\n" + cut,
+			[]string{strings.TrimSuffix(pkcs8, "\r\n"), encrypted, cut},
+		},
+	} {
+		got := PrivateKeyBlocks(tc.value)
+		if strings.Join(got, "|") != strings.Join(tc.want, "|") || len(got) != len(tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+		if HoldsPrivateKey(tc.value) != (len(tc.want) > 0) {
+			t.Errorf("%s: HoldsPrivateKey disagrees with the blocks found", tc.name)
+		}
+	}
+}

@@ -29,9 +29,12 @@ type configEndpoint struct {
 	// the Rewst config endpoint answers when its integration token has expired
 	// or the IoT Hub daily quota is exhausted (sc-126322).
 	OmitDeviceID bool
-	srv          *httptest.Server
-	mu           sync.Mutex
-	requests     int
+	// extra is merged into the served configuration (SetExtra), for a
+	// scenario that needs fields the default one lacks.
+	extra    map[string]any
+	srv      *httptest.Server
+	mu       sync.Mutex
+	requests int
 }
 
 type servedConfiguration struct {
@@ -54,6 +57,7 @@ func newConfigEndpoint(t *testing.T, orgID string) *configEndpoint {
 		c.mu.Lock()
 		c.requests++
 		omit := c.OmitDeviceID
+		extra := c.extra
 		c.mu.Unlock()
 		if r.Header.Get("x-rewst-secret") != c.Secret {
 			http.Error(w, "missing or wrong x-rewst-secret", http.StatusUnauthorized)
@@ -63,15 +67,20 @@ func newConfigEndpoint(t *testing.T, orgID string) *configEndpoint {
 		if omit {
 			deviceID = ""
 		}
-		body := map[string]any{"configuration": servedConfiguration{
+		served, _ := json.Marshal(servedConfiguration{
 			DeviceID:        deviceID,
 			RewstOrgID:      orgID,
 			RewstEngineHost: "engine.e2e.invalid",
 			SharedAccessKey: key,
 			AzureIotHubHost: "127.0.0.1",
-		}}
+		})
+		configuration := map[string]any{}
+		_ = json.Unmarshal(served, &configuration)
+		for field, value := range extra {
+			configuration[field] = value
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(body)
+		_ = json.NewEncoder(w).Encode(map[string]any{"configuration": configuration})
 	})
 	c.srv = httptest.NewServer(mux)
 	t.Cleanup(c.srv.Close)
@@ -254,4 +263,12 @@ func (c *configEndpoint) SetOmitDeviceID(omit bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.OmitDeviceID = omit
+}
+
+// SetExtra merges fields into the served configuration, replacing any of the
+// same name; nil serves the default configuration again.
+func (c *configEndpoint) SetExtra(extra map[string]any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.extra = extra
 }

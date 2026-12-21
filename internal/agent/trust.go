@@ -63,6 +63,38 @@ func HoldsPrivateKey(value string) bool {
 	return privateKeyBlock.MatchString(value)
 }
 
+// privateKeyText matches a private key block as written, from the first line
+// privateKeyBlock recognises to the next private key END line, or to the end
+// of the value when that line is missing.
+var privateKeyText = regexp.MustCompile(
+	`(?s)` + privateKeyBlock.String() + `.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`,
+)
+
+// PrivateKeyBlocks returns the private keys in a PEM value exactly as they
+// are written in it (sc-151164), so the support bundle can scrub them from
+// its other entries as it does the credentials.
+func PrivateKeyBlocks(value string) []string {
+	return privateKeyText.FindAllString(value, -1)
+}
+
+// CertificateConfigKeys are the config.json keys that hold certificates:
+// postback_ca_pem, mqtt_ca_pem and mqtt_client_cert_pem. Certificates are not
+// credentials, so these fields are shown in the install's configuration line
+// and in the support bundle - unless one holds a private key, which install
+// refuses in each of them (NormalizePostbackCA, Device.MisplacedPrivateKeys)
+// but a config.json written before the refusal, or edited by hand, may still
+// carry. Device.Redacted and the bundle mask such a field whole (sc-151164).
+var CertificateConfigKeys = []string{postbackCAPEMKey, mqttCAPEMKey, mqttClientCertPEMKey}
+
+// maskedIfPrivateKey is a certificate field as it may be shown: as it is, or
+// RedactedValue when it holds a private key.
+func maskedIfPrivateKey(value string) string {
+	if HoldsPrivateKey(value) {
+		return RedactedValue
+	}
+	return value
+}
+
 // NormalizePostbackCA checks a postback_ca_pem value (sc-143993) and returns
 // it as config.json keeps it: the certificates in it, re-encoded, and nothing
 // else. Blank is valid and stays empty: the system trust store alone.

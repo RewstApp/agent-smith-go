@@ -330,6 +330,7 @@ func (svc *serviceContext) Execute(
 	device.PostbackURL = validPostbackURL(device.PostbackURL, logger)
 	device.MqttResultsTopic = validResultsTopic(device, logger)
 	device = validTopics(device, logger)
+	reportMisplacedPrivateKeys(device, logger)
 	device.ProxyURL = strings.TrimSpace(device.ProxyURL)
 	proxy, err := device.Proxy()
 	if err != nil {
