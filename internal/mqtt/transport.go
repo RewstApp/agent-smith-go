@@ -22,29 +22,43 @@ import (
 // proxy's refusal is an error rather than a panic.
 func openConnection(proxy utils.ProxyFunc) mqtt.OpenConnectionFunc {
 	return func(broker *url.URL, o mqtt.ClientOptions) (net.Conn, error) {
-		timeout := o.ConnectTimeout
-		if timeout <= 0 {
-			timeout = utils.DefaultMqttConnectTimeout
-		}
-		switch broker.Scheme {
-		case "ws", "wss":
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			return dialWebSocket(ctx, broker, o, BrokerProxy(proxy, broker))
-		case "ssl", "tls", "mqtts", "mqtt+ssl", "tcps":
-			return tls.DialWithDialer(
-				&net.Dialer{Timeout: timeout},
-				"tcp",
-				broker.Host,
-				o.TLSConfig,
-			)
-		case "tcp", "mqtt":
-			// A generic broker's plain transport, allowed only by
-			// mqtt_allow_insecure (sc-139471).
-			return (&net.Dialer{Timeout: timeout}).Dial("tcp", broker.Host)
-		default:
-			return nil, fmt.Errorf("unsupported broker scheme %q", broker.Scheme)
-		}
+		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout(o))
+		defer cancel()
+		return dialBroker(ctx, broker, o, proxy)
+	}
+}
+
+// connectTimeout bounds opening one broker connection: the options' connect
+// timeout, or the documented default when they carry none.
+func connectTimeout(o mqtt.ClientOptions) time.Duration {
+	if o.ConnectTimeout <= 0 {
+		return utils.DefaultMqttConnectTimeout
+	}
+	return o.ConnectTimeout
+}
+
+// dialBroker opens the connection to one broker, everything before MQTT's
+// CONNECT: the TCP connection, the CONNECT tunnel through the proxy for a
+// WebSocket, TLS, and the WebSocket upgrade. The agent's connections and
+// ProbeBrokers both open theirs here (sc-151162), so the check before a
+// proxy_url change is applied dials exactly what the next connection will.
+func dialBroker(
+	ctx context.Context,
+	broker *url.URL,
+	o mqtt.ClientOptions,
+	proxy utils.ProxyFunc,
+) (net.Conn, error) {
+	switch broker.Scheme {
+	case "ws", "wss":
+		return dialWebSocket(ctx, broker, o, BrokerProxy(proxy, broker))
+	case "ssl", "tls", "mqtts", "mqtt+ssl", "tcps":
+		return (&tls.Dialer{Config: o.TLSConfig}).DialContext(ctx, "tcp", broker.Host)
+	case "tcp", "mqtt":
+		// A generic broker's plain transport, allowed only by
+		// mqtt_allow_insecure (sc-139471).
+		return (&net.Dialer{}).DialContext(ctx, "tcp", broker.Host)
+	default:
+		return nil, fmt.Errorf("unsupported broker scheme %q", broker.Scheme)
 	}
 }
 

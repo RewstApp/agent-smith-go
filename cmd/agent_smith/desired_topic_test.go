@@ -293,6 +293,7 @@ func newDocumentTestService(t *testing.T) (*serviceContext, func(doc string) str
 	return svc, func(doc string) string {
 		var buf bytes.Buffer
 		svc.applySettingsDocument(
+			context.Background(),
 			[]byte(doc), hclog.New(&hclog.LoggerOptions{Output: &buf, Level: hclog.Debug}),
 		)
 		return buf.String()

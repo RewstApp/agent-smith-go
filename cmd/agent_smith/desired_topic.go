@@ -124,7 +124,7 @@ func (svc *serviceContext) desiredTopicLoop(
 		case <-ctx.Done():
 			return
 		case doc := <-docs:
-			svc.applySettingsDocument(doc, logger)
+			svc.applySettingsDocument(ctx, doc, logger)
 		}
 	}
 }
@@ -143,7 +143,11 @@ func (svc *serviceContext) desiredTopicLoop(
 // acknowledgements, which still describe what is in effect. Unlike on the
 // twin, whose hub numbers the versions and may deliver a PATCH twice, an older
 // version here is the publisher's mistake, so it is said aloud.
-func (svc *serviceContext) applySettingsDocument(payload []byte, logger hclog.Logger) {
+func (svc *serviceContext) applySettingsDocument(
+	ctx context.Context,
+	payload []byte,
+	logger hclog.Logger,
+) {
 	svc.settings.mu.RLock()
 	current, applied := svc.settings.device, svc.settings.version
 	svc.settings.mu.RUnlock()
@@ -190,13 +194,14 @@ func (svc *serviceContext) applySettingsDocument(payload []byte, logger hclog.Lo
 	}
 
 	update := validateDesired(doc, version, current)
+	update.full = true
 	for key := range previous {
 		setting, known := runtimeSettings[key]
 		if _, named := doc[key]; known && !named {
 			update.acks[key] = clearedAck(setting, update.device, version)
 		}
 	}
-	acks := svc.applyUpdate(update, "the broker", logger)
+	acks := svc.applyUpdate(ctx, update, "the broker", logger)
 	if len(update.changed) == 0 {
 		logger.Info(
 			"Read the settings document from the broker; no setting changed",

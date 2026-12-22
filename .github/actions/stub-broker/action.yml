@@ -63,6 +63,13 @@ inputs:
     description: "How long the device stays refused unless brought online first"
     required: false
     default: "45"
+  offline_keep:
+    description: >-
+      "true" leaves the device's current connections up and refuses only its
+      new CONNECTs, so a setting still arrives over the live connection and
+      the connection it makes the agent open is refused (sc-151162).
+    required: false
+    default: "false"
   proxy:
     description: >-
       "true" also serves MQTT over WebSocket on ws_port and an HTTP proxy on
@@ -399,10 +406,12 @@ runs:
         ENGINE_URL: ${{ inputs.engine_url }}
         DEVICE_ID: ${{ inputs.device_id }}
         SECONDS: ${{ inputs.offline_seconds }}
+        KEEP: ${{ inputs.offline_keep }}
       run: |
         if (-not $env:ENGINE_URL -or -not $env:DEVICE_ID) { Write-Error "offline needs engine_url and device_id"; exit 1 }
-        $r = Invoke-RestMethod -Method Post -Uri "$($env:ENGINE_URL)/_control/devices/$($env:DEVICE_ID)/offline?seconds=$($env:SECONDS)" -TimeoutSec 30
-        Write-Output "Device $($env:DEVICE_ID) offline for $($r.offline_seconds)s; dropped $($r.dropped) connection(s)"
+        $keep = if ($env:KEEP -eq 'true') { '&keep=true' } else { '' }
+        $r = Invoke-RestMethod -Method Post -Uri "$($env:ENGINE_URL)/_control/devices/$($env:DEVICE_ID)/offline?seconds=$($env:SECONDS)$keep" -TimeoutSec 30
+        Write-Output "Device $($env:DEVICE_ID) offline for $($r.offline_seconds)s; dropped $($r.dropped) connection(s), kept=$($r.kept)"
 
     - name: Bring the device back online
       if: inputs.mode == 'online'

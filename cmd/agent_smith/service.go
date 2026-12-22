@@ -356,6 +356,9 @@ func (svc *serviceContext) Execute(
 	}
 
 	svc.setLiveDevice(device)
+	// The proxy_url a previous process went back from (sc-151162), so a
+	// settings document that still names it is not tried again.
+	svc.loadRevertedProxy(logger)
 	svc.rootLogger = logger
 	svc.reconfigure = make(chan struct{}, 1)
 	svc.healthRetime = make(chan struct{}, 1)
@@ -622,14 +625,15 @@ func (svc *serviceContext) Execute(
 	rg := utils.ReconnectTimeoutGenerator{}
 
 	for {
-		// Wait for the timeout
+		// Wait for the timeout.
 		if rg.Timeout() > 0 {
-			logger.Info("Reconnecting in", "timeout", rg.Timeout())
+			wait := svc.reconnectWait(rg.Timeout())
+			logger.Info("Reconnecting in", "timeout", wait)
 			select {
 			case <-stopped:
 				svc.stopWorkers(cancel, logger)
 				return 0
-			case <-time.After(rg.Timeout()):
+			case <-time.After(wait):
 				logger.Info("Reconnecting...")
 				_ = notifier.Notify("AgentStatus:Reconnecting") // Best effort notification
 			}
@@ -637,6 +641,10 @@ func (svc *serviceContext) Execute(
 
 		// Move to the next timeout
 		rg.Next()
+
+		// A proxy_url no connection subscribed through within its trial goes
+		// back to the previous proxy before the next connection (sc-151162).
+		svc.revertExpiredProxyTrial(logger)
 
 		// Each cycle starts from the settings in effect, so a worker count the
 		// device twin changed takes effect here (sc-129688). A reconfigure
@@ -1030,6 +1038,9 @@ func (svc *serviceContext) runCycle(
 	// (sc-132989); it is written before the first health report so that
 	// report already says how the update ended.
 	svc.confirmUpdate(logger)
+	// A proxy_url on trial that this cycle connected through is kept and
+	// saved (sc-151162).
+	svc.confirmProxyTrial(device.ProxyURL, logger)
 
 	// Now that connectivity is restored, re-attempt any postbacks that were
 	// spooled to disk when the engine was previously unreachable. Run it on a

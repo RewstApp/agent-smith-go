@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,7 +43,9 @@ func configFileValues(t *testing.T, path string) map[string]json.RawMessage {
 
 // Every new key: a valid value is applied and persisted, an invalid one is
 // rejected naming the flag with the value in effect kept, and a removed key is
-// cleared with the value in effect kept.
+// cleared with the value in effect kept. proxy_url changes how the agent
+// reaches IoT Hub here, so it is applied as a trial and persisted once a
+// connection subscribes through it (sc-151162).
 func TestApplyDesired_NewKeysAppliedRejectedClearedPersisted(t *testing.T) {
 	clearRuntimeProxyEnv(t)
 	cases := []struct {
@@ -90,6 +93,7 @@ func TestApplyDesired_NewKeysAppliedRejectedClearedPersisted(t *testing.T) {
 			for _, bad := range c.invalid {
 				before, _ := os.ReadFile(svc.ConfigFile)
 				acks := svc.applyDesired(
+					context.Background(),
 					[]byte(`{"$version": `+itoa(version)+`, "`+c.key+`": `+bad+`}`),
 					false,
 					hclog.NewNullLogger(),
@@ -109,14 +113,22 @@ func TestApplyDesired_NewKeysAppliedRejectedClearedPersisted(t *testing.T) {
 			}
 
 			acks := svc.applyDesired(
+				context.Background(),
 				[]byte(`{"$version": `+itoa(version)+`, "`+c.key+`": `+c.valid+`}`),
 				false,
 				hclog.NewNullLogger(),
 			)
 			version++
-			if ack := acks[c.key]; ack.Status != settingApplied || ack.Detail != "" ||
-				string(ack.Value) != c.appliedValue {
+			trial := c.key == "proxy_url"
+			if ack := acks[c.key]; ack.Status != settingApplied ||
+				(ack.Detail != "") != trial || string(ack.Value) != c.appliedValue {
 				t.Errorf("valid %s: ack %+v (value %s)", c.key, ack, ack.Value)
+			}
+			if trial {
+				if _, saved := configFileValues(t, svc.ConfigFile)[c.key]; saved {
+					t.Errorf("%s was saved before a connection subscribed through it", c.key)
+				}
+				svc.confirmProxyTrial("http://proxy.corp:3128", hclog.NewNullLogger())
 			}
 			if got := string(configFileValues(t, svc.ConfigFile)[c.key]); got != c.appliedValue {
 				t.Errorf("config file %s = %s, want %s", c.key, got, c.appliedValue)
@@ -130,6 +142,7 @@ func TestApplyDesired_NewKeysAppliedRejectedClearedPersisted(t *testing.T) {
 			}
 
 			acks = svc.applyDesired(
+				context.Background(),
 				[]byte(`{"$version": `+itoa(version)+`, "`+c.key+`": null}`),
 				false,
 				hclog.NewNullLogger(),
@@ -168,6 +181,7 @@ func TestApplyDesired_HealthIntervalRetimesTheRunningReporter(t *testing.T) {
 	}
 	svc.spool.countDrop(dropReasonExpired) // a change for the next tick to publish
 	acks := svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 1, "health_report_interval_seconds": 1}`),
 		false,
 		hclog.NewNullLogger(),
@@ -186,6 +200,7 @@ func TestApplyDesired_RetimeOnlyWhenAnIntervalChanged(t *testing.T) {
 	svc, _ := newSettingsTestService(t, settingsTestConfig)
 	svc.healthRetime = make(chan struct{}, 1)
 	svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 1, "command_heartbeat_seconds": 30, "worker_count": 10}`),
 		false,
 		hclog.NewNullLogger(),
@@ -196,6 +211,7 @@ func TestApplyDesired_RetimeOnlyWhenAnIntervalChanged(t *testing.T) {
 	default:
 	}
 	svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 2, "command_heartbeat_seconds": 2}`),
 		false,
 		hclog.NewNullLogger(),
@@ -228,6 +244,7 @@ func TestApplyDesired_LogLimitsApplyToTheLogWriter(t *testing.T) {
 	}
 
 	svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 1, "log_max_bytes": 64, "log_max_files": 2}`),
 		false,
 		hclog.NewNullLogger(),
@@ -253,6 +270,7 @@ func TestApplyDesired_LogLimitsApplyToTheLogWriter(t *testing.T) {
 
 	// Only one of the two named still sets both, from the settings in effect.
 	svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 2, "log_max_files": 3}`),
 		false,
 		hclog.NewNullLogger(),
@@ -305,12 +323,22 @@ func TestApplyDesired_SyslogSwitchesTheLogSink(t *testing.T) {
 	logger := hclog.New(&hclog.LoggerOptions{Output: svc.logSink, Level: hclog.Info})
 
 	logger.Info("before")
-	acks := svc.applyDesired([]byte(`{"$version": 1, "syslog": true}`), false, logger)
+	acks := svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 1, "syslog": true}`),
+		false,
+		logger,
+	)
 	if acks["syslog"].Status != settingApplied || len(opened) != 1 || !svc.logSink.Syslog() {
 		t.Fatalf("acks %+v opened %d", acks, len(opened))
 	}
 	logger.Info("while on")
-	svc.applyDesired([]byte(`{"$version": 2, "syslog": false}`), false, logger)
+	svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 2, "syslog": false}`),
+		false,
+		logger,
+	)
 	logger.Info("after")
 
 	forwarded := strings.Join(opened[0].got(), "")
@@ -339,6 +367,7 @@ func TestApplyDesired_SyslogOpenFailureIsReported(t *testing.T) {
 		return nil, errors.New("event log unavailable")
 	})
 	acks := svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 1, "syslog": true}`),
 		false,
 		hclog.New(&hclog.LoggerOptions{Output: &file}),
@@ -429,6 +458,7 @@ func TestApplyDesired_ProxyURLAppliesLiveAndMasksCredentials(t *testing.T) {
 
 	raw := "http://agent:" + runtimeProxyPass + "@proxy.corp:3128"
 	acks := svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 1, "proxy_url": " `+raw+` "}`),
 		false,
 		logger,
@@ -448,6 +478,11 @@ func TestApplyDesired_ProxyURLAppliesLiveAndMasksCredentials(t *testing.T) {
 	default:
 		t.Error("a proxy_url change did not end the connection cycle")
 	}
+	// On trial (sc-151162): saved once a connection subscribes through it.
+	if _, saved := configFileValues(t, svc.ConfigFile)["proxy_url"]; saved {
+		t.Error("proxy_url was saved before a connection subscribed through it")
+	}
+	svc.confirmProxyTrial(raw, logger)
 	if got := string(configFileValues(t, svc.ConfigFile)["proxy_url"]); got != `"`+raw+`"` {
 		t.Errorf("config file proxy_url %s, want the URL as given, trimmed", got)
 	}
@@ -461,6 +496,7 @@ func TestApplyDesired_ProxyURLAppliesLiveAndMasksCredentials(t *testing.T) {
 	// A rejection names the problem without the credentials and keeps the
 	// proxy in effect.
 	acks = svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 2, "proxy_url": "socks5://agent:`+runtimeProxyPass+`@proxy:1080"}`),
 		false,
 		logger,
@@ -480,7 +516,12 @@ func TestApplyDesired_ProxyURLAppliesLiveAndMasksCredentials(t *testing.T) {
 	}
 
 	// Cleared to "" returns to the environment.
-	acks = svc.applyDesired([]byte(`{"$version": 3, "proxy_url": ""}`), false, logger)
+	acks = svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 3, "proxy_url": ""}`),
+		false,
+		logger,
+	)
 	if acks["proxy_url"].Status != settingApplied {
 		t.Errorf("ack %+v", acks["proxy_url"])
 	}
