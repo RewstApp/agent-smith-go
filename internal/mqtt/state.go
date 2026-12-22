@@ -18,14 +18,20 @@ const (
 	// the broker refused its command subscription, so no command can reach
 	// it (sc-149475).
 	SubscriptionRefusedReason = "subscription_refused"
+	// ReconfiguringReason says the agent ended its connection to apply a new
+	// worker_count or proxy_url and connects again at once; the next
+	// connection's online replaces it, and while that connection cannot be
+	// made it stays (sc-151163).
+	ReconfiguringReason = "reconfiguring"
 )
 
 // Presence is the message the agent keeps, retained, on a generic broker's
-// mqtt_status_topic (sc-143992), one of four:
+// mqtt_status_topic (sc-143992), one of five:
 //
 //	{"online":true,"since":"<RFC 3339>","agent_version":"v1.15.0"}  after each subscribe
 //	{"online":false,"reason":"stopped"}                             a clean service stop
 //	{"online":false,"reason":"subscription_refused"}                a refused command subscription
+//	{"online":false,"reason":"reconfiguring"}                       a reconnect to apply a setting
 //	{"online":false}                                                the last will
 //
 // The broker publishes the last will itself when the connection ends without

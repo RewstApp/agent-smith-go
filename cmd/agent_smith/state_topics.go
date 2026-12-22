@@ -98,8 +98,9 @@ func announceOnline(
 }
 
 // announceOffline publishes the presence of a cycle about to disconnect that
-// no command can reach afterwards: the service is stopping, or the broker
-// refused the command subscription (sc-149475). The DISCONNECT that follows
+// no command can reach afterwards: the service is stopping, the broker
+// refused the command subscription (sc-149475), or the agent is reconnecting
+// to apply a setting (sc-151163). The DISCONNECT that follows
 // makes the broker discard the last will, so without this the retained
 // presence would keep saying what it said before - online, after a stop or a
 // reconnect the agent itself asked for. The wait is bounded like the
