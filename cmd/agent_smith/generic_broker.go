@@ -53,3 +53,19 @@ func sasRenewal(device agent.Device) (time.Duration, bool) {
 	lifetime := device.SasTokenLifetime()
 	return lifetime - utils.SasTokenRenewMargin(lifetime), true
 }
+
+// reportMisplacedPrivateKeys logs one Error at service start when a saved
+// mqtt_ca_pem or mqtt_client_cert_pem holds a private key (sc-151164).
+// Install refuses one, but a config.json written before it did, or edited by
+// hand, may hold one, and the connection works with it. The agent goes on
+// using the field as it is rather than going offline, and says where the key
+// belongs; Redacted and the support bundle withhold the field meanwhile.
+func reportMisplacedPrivateKeys(device agent.Device, logger hclog.Logger) {
+	if err := device.MisplacedPrivateKeys(); err != nil {
+		logger.Error(
+			"A certificate setting holds a private key; the agent goes on using it as it is, "+
+				"but take the key out of it (install again, or edit config.json)",
+			"error", err,
+		)
+	}
+}

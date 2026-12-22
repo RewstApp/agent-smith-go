@@ -410,6 +410,33 @@ func (d Device) GenericBrokerURL() (*url.URL, error) {
 	return u, nil
 }
 
+// MisplacedPrivateKeys refuses a private key in mqtt_ca_pem or
+// mqtt_client_cert_pem, naming each field that holds one (sc-151164). The
+// TLS configuration would not notice: AppendCertsFromPEM and X509KeyPair skip
+// any block that is not a certificate, so a CA bundle with the CA's key in it,
+// or a combined certificate-and-key file, connects. But neither field is a
+// credential, so a key in one would be logged by the install, kept in
+// config.json beside the settings and shown in the support bundle. Config
+// mode refuses it at install, whatever the broker. The service does not: a
+// saved one keeps connecting - refusing it would take a working agent offline
+// - and this error is logged once at start. postback_ca_pem has its own
+// check, NormalizePostbackCA.
+func (d Device) MisplacedPrivateKeys() error {
+	var errs []error
+	if HoldsPrivateKey(d.MqttCAPEM) {
+		errs = append(errs, errors.New(
+			mqttCAPEMKey+" holds a private key: give only the CA's certificate",
+		))
+	}
+	if HoldsPrivateKey(d.MqttClientCertPEM) {
+		errs = append(errs, errors.New(
+			mqttClientCertPEMKey+" holds a private key: give only the certificate here, "+
+				"and the key in mqtt_client_key_pem",
+		))
+	}
+	return errors.Join(errs...)
+}
+
 // MqttTLSConfig is the TLS configuration a generic broker is dialled with:
 // TLS 1.2 or later, the system's trust store plus mqtt_ca_pem, and the client
 // certificate when one is set.

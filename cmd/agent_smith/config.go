@@ -55,6 +55,13 @@ func validateConfiguration(device agent.Device) error {
 	if err := device.ValidateDesiredTopic(); err != nil {
 		return err
 	}
+	// A private key in mqtt_ca_pem or mqtt_client_cert_pem (sc-151164): the
+	// connection would skip it, but the fields are logged and kept as they
+	// are. Checked before the broker so a key-only value is named for what it
+	// holds, not for the certificate it lacks.
+	if err := device.MisplacedPrivateKeys(); err != nil {
+		return err
+	}
 	// IoT Hub's shared_access_key and azure_iot_hub_host, or a generic
 	// broker's URL, credential and TLS material (sc-139471).
 	return device.ValidateBroker()

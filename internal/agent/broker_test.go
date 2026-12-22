@@ -271,3 +271,86 @@ func TestRedacted_MasksTheGenericBrokersCredentials(t *testing.T) {
 		t.Error("Redacted modified the receiver")
 	}
 }
+
+// A private key in mqtt_ca_pem or mqtt_client_cert_pem is named, field by
+// field, whatever the broker (sc-151164); certificates alone are not.
+func TestMisplacedPrivateKeys(t *testing.T) {
+	cert, key := testPEM(t)
+	caRefusal := "mqtt_ca_pem holds a private key: give only the CA's certificate"
+	certRefusal := "mqtt_client_cert_pem holds a private key: give only the certificate here, " +
+		"and the key in mqtt_client_key_pem"
+	for _, tc := range []struct {
+		name       string
+		ca, client string
+		want       string
+	}{
+		{"certificates only", cert, cert, ""},
+		{"nothing set", "", "", ""},
+		{"a key beside the CA", cert + key, cert, caRefusal},
+		{"a key alone where the CA belongs", key, "", caRefusal},
+		{"a combined certificate-and-key file", cert, key + cert, certRefusal},
+		{"both", cert + key, cert + key, caRefusal + "\n" + certRefusal},
+	} {
+		for _, d := range []Device{genericDevice(), {DeviceId: "hub-01"}} {
+			d.MqttCAPEM, d.MqttClientCertPEM = tc.ca, tc.client
+			got := ""
+			if err := d.MisplacedPrivateKeys(); err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Errorf("%s, broker %q: %q, want %q", tc.name, d.Broker, got, tc.want)
+			}
+		}
+	}
+}
+
+// The refusal is the install's, not the connection's: a saved CA bundle with
+// a key in it, or a combined certificate-and-key file, still validates and
+// builds the TLS configuration the service connects with (sc-151164).
+func TestMqttTLSConfig_ASavedKeyInACertificateFieldStillConnects(t *testing.T) {
+	cert, key := testPEM(t)
+	d := genericDevice()
+	d.MqttCAPEM = cert + key
+	d.MqttClientCertPEM, d.MqttClientKeyPEM = cert+key, key
+	if err := d.ValidateBroker(); err != nil {
+		t.Fatalf("the service would refuse the saved configuration: %v", err)
+	}
+	cfg, err := d.MqttTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Certificates) != 1 || len(cfg.Certificates[0].Certificate) != 1 {
+		t.Errorf("client certificate chain %d, want the one certificate", len(cfg.Certificates))
+	}
+	certs, err := d.BrokerCertificates()
+	if err != nil || len(certs) != 2 {
+		t.Errorf("certificates %+v, %v; want the client's and the CA's", certs, err)
+	}
+}
+
+// A certificate field holding a private key is masked whole in the logged
+// configuration; one holding certificates is shown (sc-151164).
+func TestRedacted_MasksACertificateFieldHoldingAKey(t *testing.T) {
+	cert, key := testPEM(t)
+	d := genericDevice()
+	d.MqttCAPEM, d.MqttClientCertPEM, d.PostbackCAPEM = cert, cert, cert
+	if r := d.Redacted(); r.MqttCAPEM != cert || r.MqttClientCertPEM != cert ||
+		r.PostbackCAPEM != cert {
+		t.Errorf("certificates are not secrets and must be kept: %+v", r)
+	}
+
+	d.MqttCAPEM, d.MqttClientCertPEM, d.PostbackCAPEM = cert+key, key+cert, cert+key
+	r := d.Redacted()
+	for field, got := range map[string]string{
+		"mqtt_ca_pem":          r.MqttCAPEM,
+		"mqtt_client_cert_pem": r.MqttClientCertPEM,
+		"postback_ca_pem":      r.PostbackCAPEM,
+	} {
+		if got != RedactedValue {
+			t.Errorf("%s shown as %q, want %q", field, got, RedactedValue)
+		}
+	}
+	if d.MqttCAPEM != cert+key {
+		t.Error("Redacted modified the receiver")
+	}
+}
