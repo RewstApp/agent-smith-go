@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -39,6 +40,9 @@ const (
 	settingRejected    = "rejected"
 	settingUnsupported = "unsupported"
 	settingCleared     = "cleared"
+	// settingReverted is proxy_url's alone: a document that still names the
+	// proxy the agent went back from (sc-151162, proxy_trial.go).
+	settingReverted = "reverted"
 )
 
 // maxUnsupportedAcks bounds how many unknown keys one desired document can
@@ -299,6 +303,13 @@ type desiredUpdate struct {
 	// write to the config file.
 	changed map[string]json.RawMessage
 	device  agent.Device
+	// base is the device the document was read against: the settings in
+	// effect before it.
+	base agent.Device
+	// full marks the whole desired state - a twin GET answer or a generic
+	// broker's settings document - rather than a PATCH, so a key it leaves
+	// out is no longer asked for.
+	full bool
 }
 
 // liveSettings is the service's view of the settings in effect: the device as
@@ -404,7 +415,9 @@ func (svc *serviceContext) readDesired(payload []byte, full bool) (*desiredUpdat
 	if version != 0 && (version < applied || (!full && version == applied)) {
 		return nil, nil
 	}
-	return validateDesired(doc, version, current), nil
+	update := validateDesired(doc, version, current)
+	update.full = full
+	return update, nil
 }
 
 // validateDesired checks every key of a desired document against the
@@ -428,6 +441,7 @@ func validateDesired(
 		acks:    map[string]mqtt.SettingAck{},
 		changed: map[string]json.RawMessage{},
 		device:  current,
+		base:    current,
 	}
 	unsupported := 0
 	for _, key := range keys {
@@ -485,6 +499,7 @@ func clearedAck(setting runtimeSetting, device agent.Device, version int64) mqtt
 // (applyUpdate). It returns the acknowledgements to report, nil when there is
 // nothing to report.
 func (svc *serviceContext) applyDesired(
+	ctx context.Context,
 	payload []byte,
 	full bool,
 	logger hclog.Logger,
@@ -498,7 +513,7 @@ func (svc *serviceContext) applyDesired(
 		logger.Debug("Desired properties already applied; ignored")
 		return nil
 	}
-	return svc.applyUpdate(update, "the device twin", logger)
+	return svc.applyUpdate(ctx, update, "the device twin", logger)
 }
 
 // applyUpdate applies a validated desired document; source names where it
@@ -507,13 +522,18 @@ func (svc *serviceContext) applyDesired(
 // postback budget), the auto-updater is started or stopped, a worker-count
 // change ends the connection cycle at its next safe point so the next cycle
 // starts with the new pool (running commands finish; none is killed), and the
-// config file is rewritten so a restart keeps the values. It returns the
-// acknowledgements to report.
+// config file is rewritten so a restart keeps the values. A proxy_url that
+// changes how the agent reaches its broker is checked first and applied as a
+// trial, saved only once a connection subscribes through it (sc-151162,
+// screenProxyChange). It returns the acknowledgements to report.
 func (svc *serviceContext) applyUpdate(
+	ctx context.Context,
 	update *desiredUpdate,
 	source string,
 	logger hclog.Logger,
 ) map[string]mqtt.SettingAck {
+	trial := svc.screenProxyChange(ctx, update, logger)
+
 	svc.settings.mu.Lock()
 	svc.settings.device = update.device
 	svc.settings.version = max(svc.settings.version, update.version)
@@ -540,19 +560,32 @@ func (svc *serviceContext) applyUpdate(
 		changed = append(changed, key)
 	}
 	sort.Strings(changed)
-	if err := svc.persistSettings(update.changed); err != nil {
-		logger.Warn(
-			"Applied runtime settings for this process but could not rewrite the config file; "+
-				"a restart returns to the file's values",
-			"settings", changed,
-			"path", svc.ConfigFile,
-			"error", err,
-		)
-		for _, key := range changed {
-			ack := update.acks[key]
-			ack.Detail = "applied for this process; the config file could not be updated: " +
-				err.Error()
-			update.acks[key] = ack
+	// A proxy_url on trial stays out of the config file until a connection
+	// subscribes through it (confirmProxyTrial).
+	persist := update.changed
+	if trial {
+		persist = maps.Clone(update.changed)
+		delete(persist, "proxy_url")
+	}
+	if len(persist) > 0 {
+		if err := svc.persistSettings(persist); err != nil {
+			saved := slices.DeleteFunc(slices.Clone(changed), func(key string) bool {
+				_, ok := persist[key]
+				return !ok
+			})
+			logger.Warn(
+				"Applied runtime settings for this process but could not rewrite the config file; "+
+					"a restart returns to the file's values",
+				"settings", saved,
+				"path", svc.ConfigFile,
+				"error", err,
+			)
+			for _, key := range saved {
+				ack := update.acks[key]
+				ack.Detail = "applied for this process; the config file could not be updated: " +
+					err.Error()
+				update.acks[key] = ack
+			}
 		}
 	}
 
@@ -593,6 +626,16 @@ func (svc *serviceContext) applyUpdate(
 		}
 	}
 	if slices.Contains(changed, "proxy_url") {
+		if trial {
+			svc.startProxyTrial(
+				update.base.ProxyURL,
+				update.device.ProxyURL,
+				update.version,
+				logger,
+			)
+		} else {
+			svc.cancelProxyTrial()
+		}
 		svc.applyProxy(update.device.ProxyURL, logger)
 	}
 	logger.Info(
@@ -886,7 +929,7 @@ func (svc *serviceContext) twinSettingsLoop(
 			status, rid, isResponse := mqtt.ParseTwinResponse(ev.topic)
 			switch {
 			case mqtt.IsDesiredPatch(ev.topic):
-				acknowledge(svc.applyDesired(ev.payload, false, logger))
+				acknowledge(svc.applyDesired(ctx, ev.payload, false, logger))
 			case !isResponse:
 			case rid != "" && rid == pending:
 				pending = ""
@@ -901,7 +944,7 @@ func (svc *serviceContext) twinSettingsLoop(
 					break
 				}
 				if len(doc.Desired) > 0 {
-					acknowledge(svc.applyDesired(doc.Desired, true, logger))
+					acknowledge(svc.applyDesired(ctx, doc.Desired, true, logger))
 				}
 			case rid != "" && rid == ackRID:
 				ackRID = ""

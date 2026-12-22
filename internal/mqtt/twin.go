@@ -27,8 +27,11 @@ const (
 // SettingAck is the device's acknowledgement of one desired property, kept
 // under reported.settings_ack.<key> (sc-129688). Status is "applied",
 // "rejected" (the value failed validation; Value is the value still in
-// effect), "unsupported" (not on the allow-list; ignored) or "cleared" (the
-// desired property was removed; Value is the value still in effect).
+// effect), "unsupported" (not on the allow-list; ignored), "cleared" (the
+// desired property was removed; Value is the value still in effect) or, for
+// proxy_url only, "reverted" (the agent went back from that proxy after no
+// connection subscribed through it, and will not try it again until the
+// desired value changes; Value is the value still in effect, sc-151162).
 // DesiredVersion is the desired properties' $version the acknowledgement
 // answers, so Rewst can tell an applied change from a pending one.
 //

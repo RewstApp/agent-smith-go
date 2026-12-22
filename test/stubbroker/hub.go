@@ -320,18 +320,29 @@ func (h *hub) connected(deviceID string, c *clientConn) bool {
 // for the next d. Unacknowledged in-flight messages are requeued by the
 // connections' own disconnect handling, exactly as on a real network cut.
 func (h *hub) setOffline(deviceID string, dur time.Duration) int {
+	return h.refuseConnects(deviceID, dur, false)
+}
+
+// refuseConnects refuses deviceID's CONNECTs for the next d, and drops the
+// connections it holds unless keep is set. keep is a path that fails only
+// for new connections: the agent's settings still arrive over the one it
+// has, and the connection they make it open is refused (sc-151162).
+func (h *hub) refuseConnects(deviceID string, dur time.Duration, keep bool) int {
 	h.mu.Lock()
 	d := h.device(deviceID)
 	d.offlineUntil = time.Now().Add(dur)
 	conns := make([]*clientConn, 0, len(d.conns))
-	for c := range d.conns {
-		conns = append(conns, c)
+	if !keep {
+		for c := range d.conns {
+			conns = append(conns, c)
+		}
 	}
 	h.mu.Unlock()
 	for _, c := range conns {
 		_ = c.conn.Close()
 	}
-	log.Printf("%s: offline for %s; dropped %d connection(s)", deviceID, dur, len(conns))
+	log.Printf("%s: offline for %s; dropped %d connection(s), kept=%t",
+		deviceID, dur, len(conns), keep)
 	return len(conns)
 }
 
@@ -1132,7 +1143,8 @@ func (h *hub) handleEnqueue(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleDevice serves /_control/devices/{id} (snapshot), the offline and
-// online controls at /_control/devices/{id}/offline?seconds=N and
+// online controls at /_control/devices/{id}/offline?seconds=N[&keep=true]
+// (keep leaves the connections it holds up, sc-151162) and
 // /_control/devices/{id}/online, the lose-next-puback arm,
 // /_control/devices/{id}/refuse-commands?refuse=true|false (the command
 // subscription, sc-149475),
@@ -1150,9 +1162,11 @@ func (h *hub) handleDevice(w http.ResponseWriter, r *http.Request) {
 				seconds = n
 			}
 		}
-		dropped := h.setOffline(id, time.Duration(seconds)*time.Second)
-		_ = json.NewEncoder(w).
-			Encode(map[string]any{"device_id": id, "offline_seconds": seconds, "dropped": dropped})
+		keep := r.URL.Query().Get("keep") == "true"
+		dropped := h.refuseConnects(id, time.Duration(seconds)*time.Second, keep)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"device_id": id, "offline_seconds": seconds, "dropped": dropped, "kept": keep,
+		})
 	case "online":
 		h.setOnline(id)
 		_ = json.NewEncoder(w).Encode(map[string]any{"device_id": id, "online": true})

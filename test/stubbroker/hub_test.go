@@ -395,6 +395,38 @@ func TestFixture_OfflineDropsRefusesThenReadmits(t *testing.T) {
 	}
 }
 
+// keep=true refuses the device's new CONNECTs and leaves the connection it
+// holds up (sc-151162): the agent's settings still arrive, and the
+// connection they make it open is refused.
+func TestFixture_OfflineKeepRefusesOnlyNewConnections(t *testing.T) {
+	brokerAddr, engineURL, _, clientTLS, h := startFixture(t)
+	const device = "keep-device"
+	client := connectDevice(t, brokerAddr, device, clientTLS, func(mqtt.Client, mqtt.Message) {})
+	defer client.Disconnect(100)
+
+	resp, err := http.Post(
+		engineURL+"/_control/devices/"+device+"/offline?seconds=60&keep=true", "", nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	time.Sleep(200 * time.Millisecond) // sleep-ok: give a wrongful drop time to land
+	if !client.IsConnectionOpen() {
+		t.Fatal("keep=true dropped the live connection")
+	}
+	if snap := h.snapshot(device); !snap.Offline || snap.Connected != 1 {
+		t.Fatalf("snapshot after offline with keep = %+v", snap)
+	}
+
+	opts := mqtt.NewClientOptions().AddBroker("tls://" + brokerAddr).SetClientID(device).
+		SetTLSConfig(clientTLS).SetAutoReconnect(false).SetConnectTimeout(3 * time.Second)
+	retry := mqtt.NewClient(opts)
+	if tok := retry.Connect(); tok.WaitTimeout(5*time.Second) && tok.Error() == nil {
+		t.Fatal("a new CONNECT was accepted while the device was offline with keep")
+	}
+}
+
 // A refused command subscription (sc-149475) drops the device and answers its
 // next SUBSCRIBE with 0x80. paho completes that token without an error, which
 // is what the agent has to see through, and nothing is delivered until the

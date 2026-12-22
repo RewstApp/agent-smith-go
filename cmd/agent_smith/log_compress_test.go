@@ -80,7 +80,12 @@ func TestApplyDesired_LogCompressAppliesToTheLogWriter(t *testing.T) {
 	svc.logWriter = writer
 	logger := hclog.NewNullLogger()
 
-	acks := svc.applyDesired([]byte(`{"$version": 1, "log_compress": true}`), false, logger)
+	acks := svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 1, "log_compress": true}`),
+		false,
+		logger,
+	)
 	if acks["log_compress"].Status != settingApplied || !writer.CompressEnabled() ||
 		!svc.currentDevice().LogCompress {
 		t.Fatalf("on: %+v, writer compressing %v", acks["log_compress"], writer.CompressEnabled())
@@ -90,13 +95,23 @@ func TestApplyDesired_LogCompressAppliesToTheLogWriter(t *testing.T) {
 		t.Errorf("not persisted:\n%s", cfg)
 	}
 
-	acks = svc.applyDesired([]byte(`{"$version": 2, "log_compress": "yes"}`), false, logger)
+	acks = svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 2, "log_compress": "yes"}`),
+		false,
+		logger,
+	)
 	if acks["log_compress"].Status != settingRejected || !writer.CompressEnabled() ||
 		!strings.Contains(acks["log_compress"].Detail, "log_compress") {
 		t.Errorf("a string: %+v", acks["log_compress"])
 	}
 
-	acks = svc.applyDesired([]byte(`{"$version": 3, "log_compress": false}`), false, logger)
+	acks = svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 3, "log_compress": false}`),
+		false,
+		logger,
+	)
 	if acks["log_compress"].Status != settingApplied || writer.CompressEnabled() {
 		t.Errorf("off: %+v", acks["log_compress"])
 	}

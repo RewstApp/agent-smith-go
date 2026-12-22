@@ -2140,6 +2140,97 @@ jobs:
           CORRUPT_CONFIG_FIELD: worker_count
           ABSENT: s3cret-proxy
 
+      # ---- sc-151162: a runtime proxy_url is checked against the broker, then tried ----
+      - name: Set proxy_url through the twin to the stub proxy with a wrong password
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-set-desired
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          DESIRED: '{"proxy_url": "http://agent:wrong-pass@127.0.0.1:3128"}'
+
+      - name: Assert the twin acknowledges it rejected, the broker unreachable through it, before anything changed
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          PROPERTY: settings_ack.proxy_url.detail
+          MATCH: 'could not be reached through it.*407'
+          TIMEOUT_SECONDS: "90"
+
+      - name: Refuse the device's new connections, keeping the one it has
+        timeout-minutes: 5
+        uses: ./.github/actions/stub-broker
+        with:
+          mode: offline
+          engine_url: ${{ steps.setup.outputs.engine_url }}
+          device_id: ${{ steps.setup.outputs.device_id }}
+          offline_seconds: "600"
+          offline_keep: "true"
+
+      - name: Set proxy_url through the twin to the same stub proxy spelled with localhost
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-set-desired
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          DESIRED: '{"proxy_url": "http://agent:s3cret-proxy@localhost:3128"}'
+
+      - name: Assert the agent tried it and went back to the installed proxy after the 5-minute trial
+        timeout-minutes: 9
+        uses: ./.github/actions/assert-log-contains
+        with:
+          log_file: ${{ matrix.log_file }}
+          timeout_seconds: "420"
+          interval_seconds: "5"
+          patterns: |-
+            Trying proxy_url: it is saved once a connection subscribes through it, and the previous proxy comes back if none does in time: proxy=http://agent:xxxxx@localhost:3128 previous=http://agent:xxxxx@127.0.0.1:3128 trial=5m0s
+            Reverted proxy_url: no connection subscribed through it within the trial; outbound connections go back to the previous proxy: proxy=http://agent:xxxxx@localhost:3128 restored=http://agent:xxxxx@127.0.0.1:3128
+
+      - name: Let the device connect again
+        timeout-minutes: 5
+        uses: ./.github/actions/stub-broker
+        with:
+          mode: online
+          engine_url: ${{ steps.setup.outputs.engine_url }}
+          device_id: ${{ steps.setup.outputs.device_id }}
+
+      - name: Assert the twin acknowledges proxy_url reverted once the agent is back through the installed proxy
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-twin
+        env:
+          ENGINE_URL: ${{ steps.setup.outputs.engine_url }}
+          DEVICE_ID: ${{ steps.setup.outputs.device_id }}
+          PROPERTY: settings_ack.proxy_url.status
+          EXPECTED: reverted
+          TIMEOUT_SECONDS: "150"
+
+      - name: Assert the config file kept the proxy_url the agent was installed with
+        timeout-minutes: 5
+        uses: ./.github/actions/it-script
+        with:
+          script: hermetic-assert-config-value
+        env:
+          LOG_FILE: ${{ matrix.log_file }}
+          KEY: proxy_url
+          EXPECTED: http://agent:s3cret-proxy@127.0.0.1:3128
+
+      - name: Assert the wrong password never reached the log
+        timeout-minutes: 5
+        uses: ./.github/actions/assert-log-missing
+        with:
+          log_file: ${{ matrix.log_file }}
+          pattern: wrong-pass
+
       - name: Dump agent log on failure
         if: failure()
         uses: ./.github/actions/dump-agent-log

@@ -486,8 +486,8 @@ difference from the twin, where you send one property and the hub merges it:
 }
 ```
 
-`applied`, `rejected`, `unsupported` and `cleared` mean what they do on the
-twin, and `value` is always the one in effect. `desired_version` is the
+`applied`, `rejected`, `unsupported`, `cleared` and `reverted` mean what they
+do on the twin, and `value` is always the one in effect. `desired_version` is the
 document's `$version`, 0 without one. A `proxy_url` shows its password
 masked; the retained document you published holds it in full, for whoever may
 read that topic. The acknowledgements are kept in memory, so the state
@@ -2742,8 +2742,9 @@ and download requests - resolves its proxy the same way:
 
 1. **`proxy_url`** in the config file (`--proxy-url` at install or
    `--update`, where a blank value removes it, or the device twin's
-   `proxy_url` while the agent runs, sc-132991 - see "Runtime Settings from
-   the Device Twin"), an `http://` or `https://`
+   `proxy_url` while the agent runs, sc-132991, which is checked against the
+   broker and tried before it is saved so it cannot cut the agent off,
+   sc-151162 - see "Runtime Settings from the Device Twin"), an `http://` or `https://`
    URL with optional credentials. It applies to every destination, loopback
    included, except those `NO_PROXY` names, read with Go's semantics:
    `example.com` matches the name and its subdomains, `.example.com` and
@@ -2809,7 +2810,16 @@ the WebSocket through the proxy, that the proxy carried the config fetch, the
 MQTT tunnel and the result postback, that the password never reaches the log,
 and that `--diagnostic` names the proxy and the transport that worked, and
 reaches the stand-in engine through the proxy (its `HEAD` answered 405, with
-no postback recorded).
+no postback recorded). Since sc-151162 the same job then sets `proxy_url`
+through the twin to the proxy with a wrong password and asserts it is
+`rejected` with the proxy's 407 in `detail`. It then has the stub broker
+refuse the device's new connections while keeping its current one
+(`/_control/devices/{id}/offline?keep=true`), and sets `proxy_url` to the
+same proxy spelled `localhost`, which passes the check. The job asserts the
+trial is logged, the revert after 5 minutes names both proxies, and once
+the broker lets the device back the acknowledgement is `reverted`, the
+config file still holds the installed proxy, and the wrong password never
+reached the log.
 
 ### Runtime Settings from the Device Twin
 
@@ -2840,7 +2850,7 @@ and what differs is described in "Runtime settings over the broker".
 | `log_max_bytes` | `--log-max-bytes` (positive integer) | from the next write: an active file already past a lowered ceiling rotates at the next line (sc-132991) |
 | `log_max_files` | `--log-max-files` (positive integer) | at the next rotation, which discards the copies past a lowered count, plain and gzipped (sc-132991) |
 | `syslog` | `--syslog` (`true`/`false`) | at once: lines also go to the system log (Windows Event Log, `logger` on Linux and macOS) or stop going there; the log file keeps every line either way (sc-132991) |
-| `proxy_url` | `--proxy-url` (`http`/`https` with a host, or `""` for the environment's `HTTPS_PROXY`/`HTTP_PROXY`) | postbacks and the updater from their next request; MQTT at the next safe point (below) (sc-132991) |
+| `proxy_url` | `--proxy-url` (`http`/`https` with a host, or `""` for the environment's `HTTPS_PROXY`/`HTTP_PROXY`) | postbacks and the updater from their next request; MQTT at the next safe point (below) (sc-132991). A change to how the agent reaches its broker is checked first and saved only once a connection subscribes through it, or reverted after 5 minutes (below, sc-151162) |
 
 On every connection the agent subscribes to
 `$iothub/twin/PATCH/properties/desired/#` and the twin response topic
@@ -2864,8 +2874,63 @@ hub, as at install) while the old one finishes what it is running. A
 `proxy_url` is acknowledged, and logged, with its password masked
 (`http://agent:xxxxx@proxy:3128`, as `utils.RedactURL` renders it everywhere
 else); the config file keeps it as given, as the installer writes it. A
-value that fails validation is `rejected` and the proxy in effect is kept, so
-a mistyped URL cannot cut an endpoint off. An applied setting is written into the config file through
+value that fails validation is `rejected` and the proxy in effect is kept.
+
+Validation proves only that a `proxy_url` is well formed. A proxy that is
+down, on the wrong port or refusing the agent's credentials used to be
+applied and saved all the same, and then blocked the very connection a fix
+would have had to arrive over, until someone ran `--update --proxy-url` or
+edited `config.json` on the machine. So since sc-151162 a `proxy_url` that
+changes how the agent reaches its broker - which brokers it tries and through
+which proxy, with `NO_PROXY` applied - is checked and tried before it is
+saved:
+
+- **Checked before it is applied.** While the current connection stays up,
+  the agent opens the connection its next one would open, through the new
+  proxy: each broker in order, with the same tunnel, TLS and WebSocket
+  upgrade, closed before any MQTT packet is sent, each within the MQTT
+  connect timeout (`mqtt_connect_timeout_seconds`, 30 s by default). If no
+  broker can be reached, the setting is `rejected` and nothing changes. The
+  `detail` gives the reason, for example `the broker could not be reached
+  through it, so it was not applied: MQTT over WebSocket (443): the proxy
+  http://agent:xxxxx@proxy:3128 refused CONNECT hub:443 with status 407; ...`.
+  The setting is checked again on the next reconnect, or when the document
+  is next delivered. A broker that answers the WebSocket upgrade with an HTTP
+  error still counts as reached, because the proxy carried the connection to
+  it.
+- **Then tried for 5 minutes.** A proxy that passes the check takes effect at
+  once for the next connection, the postbacks and the updater. It is
+  acknowledged `applied`, with a `detail` starting `on trial:`. The config
+  file keeps the previous proxy until a connection subscribes to the command
+  topic through the new one; then the file is rewritten and `Kept proxy_url`
+  is logged. A restart during the trial comes back on the previous proxy,
+  because the file still holds it, so a reboot cannot make a bad proxy
+  permanent. After the restart the twin's GET checks and tries the new proxy
+  again.
+- **Reverted if no connection subscribes in time.** After 5 minutes without
+  one, the agent goes back to the previous proxy before its next connection
+  (a reconnect wait that would run past the 5 minutes is cut short)
+  and logs one Error naming both, passwords masked: `Reverted proxy_url: no
+  connection subscribed through it within the trial; outbound connections go
+  back to the previous proxy: proxy=... restored=...`. It records that URL in
+  `proxy_reverted.json` beside the config file, as its SHA-256 and masked
+  form, never the password. A document that still names that URL is
+  acknowledged `reverted`, with the proxy in effect as `value` and when and
+  why in `detail`, and is not tried again, even after a restart and even
+  when another key's change raised the `$version`. To try the same URL
+  again, remove `proxy_url` from the desired properties and set it again, or
+  set a different one. A whole desired document that no longer names it (the
+  twin's GET, a generic broker's document) also clears the record.
+
+A change that leaves every broker's route as it was cannot cut the agent off,
+so it is applied and saved at once, with no check and no trial. That covers
+a generic broker on `tls://`, which never goes through a proxy, and a hub
+that `NO_PROXY` exempts. The route is compared with the proxy the config
+file holds, so during a trial a second change is checked against the proxy
+last proven, not the one on trial: going back to the saved proxy ends the
+trial with no check, and any other change is checked and tried, still
+reverting to the saved proxy. The postbacks and the updater still use the new
+proxy from their next request. An applied setting is written into the config file through
 `utils.WriteFileAtomic`, every other key left as it was, so a restart keeps
 it; with no desired property set the config file stays the source of truth.
 A failed write is a Warn and the setting still applies to the running
@@ -2892,7 +2957,10 @@ the GET on every reconnect re-acknowledges every key as well:
 validation and `value` is the one kept; `unsupported` means the key is not on
 the allow-list above and was ignored (at most 32 such keys are echoed per
 document); `cleared` means the desired property was removed - the value in
-effect is kept, so set a key explicitly to change it again. `desired_version`
+effect is kept, so set a key explicitly to change it again; `reverted`
+(`proxy_url` only, sc-151162) means the agent went back from that proxy after
+no connection subscribed through it, and does not try it again until the
+desired value changes - `value` is the proxy in effect. `desired_version`
 is the desired properties' `$version` the acknowledgement answers, which is
 how Rewst tells applied from pending: a key whose acknowledgement carries an
 older version than the twin's desired `$version` has not been read yet.
@@ -3548,7 +3616,7 @@ A unit test may not synchronise with a goroutine, or assert that nothing happene
 
 #### Bounding the e2e jobs
 
-The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-postback-ca` (a results server behind a private CA: the result refused and spooled without `postback_ca_pem`, delivered with it, and `--diagnostic --json`'s engine checks either way, sc-143993), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688; `syslog` turned on and a command's completion found in the system log, sc-139470) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; and the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996) and `hermetic-generic-broker` (a generic MQTT broker as the gateway: a command over its topic, a refused login logged without the password, sc-139471; the agent's state and presence retained on their default topics, with the last will when the connection is cut and `stopped` after a clean stop, sc-143992; runtime settings applied, rejected and cleared from the retained document and unchanged by a restart, sc-143995; `--diagnostic --json`'s `hub.broker_certificates` passing with the stub CA's expiry and the CA listed in the retained state's `health.certificates`, sc-143994) and `hermetic-results-topic` (results published to the generic broker's `mqtt_results_topic` instead of posted: one on the topic in its envelope with no postback, and one spooled while the device was off the broker and published by the flush once it was back, sc-143991; a refused command subscription logged, shown in the presence and retried, with a command run once the broker grants it, sc-149475); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks, release channels and the rollback of a failed update, startup sweeps, event log forwarding across restarts on Windows, the install refused for a configuration without a `device_id` or with a private key in a broker certificate field, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
+The end-to-end workflow (`e2e.yml`, manual dispatch with an `os` input; concurrency group `e2e`) is split into scenario-scoped jobs that each start from a fresh install (sc-126317). The **live** jobs install from the Rewst config endpoint through the shared `e2e-setup` action and run **one after another**: the live config endpoint gives every install on a platform the same device id, so two live agents at once kick each other off IoT Hub and commands land on whichever holds the connection (the first parallel run proved it on every platform). Each live job is chained behind the previous one with `needs` and `if: !cancelled()`, so a failing scenario never skips the ones after it. The **hermetic** jobs (sc-126319) install from the stub config endpoint through `hermetic-setup` under a per-job device id (`hermetic-<run>-<os>-<job>`) and talk only to the stub broker and stand-in engine on the runner, so they run in parallel with everything, cost the IoT Hub nothing, and gate the merge from day one. The jobs: live: `live-lifecycle` (install, success/failure commands, logging level, syslog, uninstall), `live-auto-update` (the happy path against the real release endpoint), `live-wedged-broker` (SUBACK withheld: bounded subscribe, prompt stop, recovery), `live-service-user` (install and update as a dedicated service account) and the Windows-only `live-windows-only` job (the `--disable-agent-postback` check; skipped outright when windows-latest is not dispatched); hermetic: `hermetic-command-timeouts` (default and configured), `hermetic-output-bounds` (stdout/stderr floods), `hermetic-timeout-composition` (a flooding command that then hangs: bounded output and the timeout together), `hermetic-connection` (the broker drops the device and refuses it for 45 s through the fixture's `/_control/devices/{id}/offline` control, then readmits it; SAS renewal) and the Windows-only `hermetic-child-process` (the kill through the job object), `hermetic-postback-spool` (a result spooled on 5xx and delivered later; a rejected result passed over, then abandoned), `hermetic-postback-ca` (a results server behind a private CA: the result refused and spooled without `postback_ca_pem`, delivered with it, and `--diagnostic --json`'s engine checks either way, sc-143993), `hermetic-journal` (redelivery after a lost PUBACK acknowledged without execution; the journal full and recovered) and `hermetic-clock-step` (a queued command replayed across a 25 h forward step; a backward step reported once), all driven through the fixture's control surface (sc-126322), `hermetic-runtime-settings` (desired properties applied live, acknowledged and kept across a restart, sc-129688; `syslog` turned on and a command's completion found in the system log, sc-139470) and `hermetic-fleet-health` (heartbeat last line past the output ceiling, no phantom in-flight entry after a restart, the command counters, `--diagnostic`'s Fleet Health, sc-131253) and `hermetic-proxy` (only an authenticated HTTP proxy as egress: config fetch, MQTT over WebSocket and postbacks through it, credentials never logged, sc-129691; the redacted `--diagnostic --bundle`, sc-129690, and `--diagnostic --json`'s exit code and checks, sc-132994; and a runtime `proxy_url` refused when the broker cannot be reached through it, and one that never carries a connection to the subscription reverted after its 5-minute trial, sc-151162) and `hermetic-log-rotation` (a small log rotated by a burst of commands with `--log-compress`: every copy gzipped within the retention bound, and the bundle carrying them as plain text, sc-132996) and `hermetic-generic-broker` (a generic MQTT broker as the gateway: a command over its topic, a refused login logged without the password, sc-139471; the agent's state and presence retained on their default topics, with the last will when the connection is cut and `stopped` after a clean stop, sc-143992; runtime settings applied, rejected and cleared from the retained document and unchanged by a restart, sc-143995; `--diagnostic --json`'s `hub.broker_certificates` passing with the stub CA's expiry and the CA listed in the retained state's `health.certificates`, sc-143994) and `hermetic-results-topic` (results published to the generic broker's `mqtt_results_topic` instead of posted: one on the topic in its envelope with no postback, and one spooled while the device was off the broker and published by the flush once it was back, sc-143991; a refused command subscription logged, shown in the presence and retried, with a command run once the broker grants it, sc-149475); plus `test-hermetic` (kill-and-replay), `test-config-response-cap`, and `e2e-go`, which runs the Go e2e scenarios of `test/e2e` (auto-update retries, digest checks, release channels and the rollback of a failed update, startup sweeps, event log forwarding across restarts on Windows, the install refused for a configuration without a `device_id` or with a private key in a broker certificate field, and on Windows the wedged stop and the locked directory - see "Go e2e scenarios" below). Every scenario that only needed a command to reach a device and a result to come back now runs hermetically; the live suite keeps the install, update, uninstall and service-account paths that need a real hub and engine, and `test/workflowlint` refuses a live trigger URL inside any hermetic job. Until the split one `test` job ran all of it serially - 247 steps, 27 minutes at p95 - so a failure was a step number deep in the chain, every scenario inherited the state the previous ones left, and the run took the sum of the scenarios rather than the longest. The commands the scenarios send live in one catalog, `.github/workflows/e2e-commands.json`, keyed by scenario name and platform family (`unix` for Linux and macOS, `windows`); `send-command` and `assert-log-contains` take a `scenario` input and the helper scripts a `SCENARIO` variable, so neither the workflow nor the matrix carries per-platform command text and a command cannot drift between platforms inside the workflow (sc-126318). The matrix describes an install - binary, config, log, service and script paths per platform - and nothing else; `test/workflowlint` enforces the allow-list. The workflow itself carries no platform conditions. Inside the actions, the helpers whose logic is the same everywhere (the log asserts and waits, the count and fixture scripts, config validation) are one pwsh step each, run through `.github/actions/_lib/Invoke-Elevated.ps1`, which runs the script in its own `pwsh -File` process on every platform (plain on Windows, under sudo on Linux and macOS, so a helper that ends on a native call expected to fail exits 0 everywhere rather than leaking `$LASTEXITCODE` on Windows alone) - forwarding the step's whole environment explicitly, as `NAME=VALUE` arguments to `env(1)` between `sudo` and `pwsh`, because Ubuntu 26.04's sudo-rs (which `ubuntu-latest` moved to on 2026-10-22) ignores `-E` and resets the environment, which turned every elevated helper's `LOG_FILE` null and the ubuntu half of the gate red for a reason that was not the agent (sc-129246); the workflow's own helper steps go through the `it-script` action, which does the same for `.github/workflows/it-scripts`. Those two are the only places the shared helpers branch on the platform. Actions whose logic genuinely differs per service manager or platform keep their own per-platform steps on purpose: `check-service`, `start-service`, `stop-service`, `kill-service` (`systemctl`, `launchctl`, `sc.exe`), `disrupt-connection` (`iptables`, `pfctl`, `netsh`), `provision-service-user`/`remove-service-user`, the `stub-*` launchers (`nohup` versus a detached WMI process), `install-agent`/`run-agent`/`update-as-service-user`/`run-e2e-package` (sudo versus direct invocation, the Windows-only service password), `delete-log`, `dump-agent-log`, `assert-syslog-contains` and the profile-noise pair. `test/workflowlint` pins the job list, caps every scenario job at 40 steps, and refuses `runner.os`, `matrix.os ==` and `(Unix)`/`(Windows)` twin steps in the workflow. The price of the per-job fresh install is one runner provisioning, checkout and install per scenario, about a minute each.
 
 #### Go e2e scenarios (`test/e2e`)
 

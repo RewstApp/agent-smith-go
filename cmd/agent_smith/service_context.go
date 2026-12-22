@@ -179,6 +179,11 @@ type serviceContext struct {
 	// before Execute, which leaves MQTT and the updater on the environment.
 	// Read it through currentProxy, or liveProxy for a client built once.
 	proxyFn atomic.Pointer[utils.ProxyFunc]
+	// proxyTrials is the proxy_url on trial and the one last reverted from
+	// (sc-151162, proxy_trial.go); probeBrokers replaces mqtt.ProbeBrokers,
+	// the check before a change is applied, in tests.
+	proxyTrials  proxyTrials
+	probeBrokers probeBrokersFunc
 	// healthRetime tells the twin reporter to re-read its intervals when the
 	// twin changes health_report_interval_seconds or command_heartbeat_seconds
 	// (sc-132991); buffered, never blocks the settings path. nil before the

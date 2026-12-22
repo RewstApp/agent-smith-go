@@ -38,6 +38,9 @@ func newSettingsTestService(t *testing.T, config string) (*serviceContext, *capt
 	}
 	svc.setLiveDevice(device)
 	svc.reconfigure = make(chan struct{}, 1)
+	// The check before a proxy_url change dials nothing here: every broker
+	// answers (sc-151162). proxy_trial_test.go replaces it where it matters.
+	svc.probeBrokers = func(context.Context, agent.Device, utils.ProxyFunc) error { return nil }
 	pub := &capturingPublisher{}
 	svc.publishHealth = pub.publish
 	return svc, pub
@@ -177,11 +180,21 @@ func TestApplyDesired_WindowAndChannelChangesWakeTheUpdater(t *testing.T) {
 	}
 	logger := hclog.NewNullLogger()
 
-	svc.applyDesired([]byte(`{"$version": 1, "logging_level": "debug"}`), false, logger)
+	svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 1, "logging_level": "debug"}`),
+		false,
+		logger,
+	)
 	if woken() {
 		t.Error("a logging change woke the updater")
 	}
-	svc.applyDesired([]byte(`{"$version": 2, "update_window": "01:00-02:00"}`), false, logger)
+	svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 2, "update_window": "01:00-02:00"}`),
+		false,
+		logger,
+	)
 	if !woken() {
 		t.Error("a window change did not wake the updater")
 	}
@@ -192,12 +205,22 @@ func TestApplyDesired_WindowAndChannelChangesWakeTheUpdater(t *testing.T) {
 	if !strings.Contains(string(cfg), `"update_window": "01:00-02:00"`) {
 		t.Errorf("the window was not persisted:\n%s", cfg)
 	}
-	svc.applyDesired([]byte(`{"$version": 3, "release_channel": "beta"}`), false, logger)
+	svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 3, "release_channel": "beta"}`),
+		false,
+		logger,
+	)
 	if !woken() {
 		t.Error("a channel change did not wake the updater")
 	}
 	// The same window again changes nothing and wakes nothing.
-	svc.applyDesired([]byte(`{"$version": 4, "update_window": "01:00-02:00"}`), false, logger)
+	svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 4, "update_window": "01:00-02:00"}`),
+		false,
+		logger,
+	)
 	if woken() {
 		t.Error("an unchanged window woke the updater")
 	}
@@ -243,7 +266,7 @@ func TestApplyDesired_AppliesLivePersistsAndAcknowledges(t *testing.T) {
 	svc, _ := newSettingsTestService(t, settingsTestConfig)
 	var logBuf bytes.Buffer
 	svc.rootLogger = hclog.New(&hclog.LoggerOptions{Output: &logBuf, Level: hclog.Info})
-	acks := svc.applyDesired([]byte(`{
+	acks := svc.applyDesired(context.Background(), []byte(`{
 		"$version": 3,
 		"logging_level": "debug",
 		"command_timeout_seconds": 5,
@@ -306,11 +329,13 @@ func TestApplyDesired_AppliesLivePersistsAndAcknowledges(t *testing.T) {
 
 	// The same version again, and an older one, are ignored.
 	if svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 3, "worker_count": 9}`),
 		false,
 		hclog.NewNullLogger(),
 	) != nil ||
 		svc.applyDesired(
+			context.Background(),
 			[]byte(`{"$version": 2, "worker_count": 9}`),
 			false,
 			hclog.NewNullLogger(),
@@ -326,6 +351,7 @@ func TestApplyDesired_RejectedValueKeepsThePreviousOne(t *testing.T) {
 	svc, _ := newSettingsTestService(t, settingsTestConfig)
 	before, _ := os.ReadFile(svc.ConfigFile)
 	acks := svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 5, "worker_count": -1}`),
 		false,
 		hclog.NewNullLogger(),
@@ -351,6 +377,7 @@ func TestApplyDesired_PersistFailureStillAppliesAndSaysSo(t *testing.T) {
 	svc, _ := newSettingsTestService(t, settingsTestConfig)
 	svc.ConfigFile = filepath.Join(t.TempDir(), "missing", "config.json")
 	acks := svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 1, "command_timeout_seconds": 9}`),
 		false,
 		hclog.NewNullLogger(),
@@ -391,6 +418,7 @@ func TestApplyDesired_TogglesTheAutoUpdater(t *testing.T) {
 	svc.autoUpdate.set(true)
 	defer svc.autoUpdate.set(false)
 	svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 1, "disable_auto_updates": true}`),
 		false,
 		hclog.NewNullLogger(),
@@ -402,6 +430,7 @@ func TestApplyDesired_TogglesTheAutoUpdater(t *testing.T) {
 		t.Errorf("stopping the updater was not logged: %s", logBuf.String())
 	}
 	svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 2, "disable_auto_updates": false}`),
 		false,
 		hclog.NewNullLogger(),
@@ -753,6 +782,7 @@ func TestReadDesired_VersionRules(t *testing.T) {
 	svc, _ := newSettingsTestService(t, settingsTestConfig)
 	log := hclog.NewNullLogger()
 	if svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 8, "command_timeout_seconds": 8}`),
 		false,
 		log,
@@ -762,24 +792,45 @@ func TestReadDesired_VersionRules(t *testing.T) {
 	// A whole-twin answer at the applied version is applied again (it fills a
 	// dropped PATCH and re-acknowledges); a PATCH at that version is not.
 	if acks := svc.applyDesired(
+		context.Background(),
 		[]byte(`{"$version": 8, "command_timeout_seconds": 8, "max_output_bytes": 4096}`),
 		true,
 		log,
 	); acks["max_output_bytes"].Status != settingApplied {
 		t.Errorf("a full document at the applied version was skipped: %+v", acks)
 	}
-	if svc.applyDesired([]byte(`{"$version": 8, "worker_count": 2}`), false, log) != nil {
+	if svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 8, "worker_count": 2}`),
+		false,
+		log,
+	) != nil {
 		t.Error("a PATCH at the applied version was applied")
 	}
-	if svc.applyDesired([]byte(`{"$version": 7, "worker_count": 2}`), true, log) != nil {
+	if svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 7, "worker_count": 2}`),
+		true,
+		log,
+	) != nil {
 		t.Error("an older full document was applied")
 	}
 	// A document without a $version applies but never moves the version back,
 	// so an older document cannot roll the settings back afterwards.
-	if svc.applyDesired([]byte(`{"command_timeout_seconds": 11}`), false, log) == nil {
+	if svc.applyDesired(
+		context.Background(),
+		[]byte(`{"command_timeout_seconds": 11}`),
+		false,
+		log,
+	) == nil {
 		t.Fatal("a document without a version was not applied")
 	}
-	if svc.applyDesired([]byte(`{"$version": 5, "command_timeout_seconds": 5}`), true, log) != nil {
+	if svc.applyDesired(
+		context.Background(),
+		[]byte(`{"$version": 5, "command_timeout_seconds": 5}`),
+		true,
+		log,
+	) != nil {
 		t.Error("an older document was applied after an unversioned one")
 	}
 	if got := svc.liveDeviceOr(agent.Device{}).ResolvedCommandTimeout(); got != 11*time.Second {
