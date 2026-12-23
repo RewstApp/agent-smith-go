@@ -312,6 +312,51 @@ func TestExecute_ALostConnectionLeavesThePresenceToTheWill(t *testing.T) {
 	}
 }
 
+// A cycle ended to apply a worker_count or proxy_url says so before its
+// clean DISCONNECT drops the last will (sc-151163): otherwise a next
+// connection that cannot be made leaves the presence saying online. The next
+// cycle says online again once it subscribes, and a stop still says stopped.
+func TestExecute_AReconfigureSaysOfflineBeforeItDisconnects(t *testing.T) {
+	client := &stateBroker{}
+	var svc *serviceContext
+	_, stop, _ := runStateService(t, stateDevice(), client, func(s *serviceContext) { svc = s })
+	waitUntil(t, "the first online", func() bool { return len(client.on(testStatusTopic)) == 1 })
+
+	svc.requestReconfigure()
+	waitUntil(t, "the next cycle's online", func() bool {
+		return len(client.on(testStatusTopic)) == 3
+	})
+	log := stop()
+
+	status := client.on(testStatusTopic)
+	want := []string{`"online":true`, `{"online":false,"reason":"reconfiguring"}`, `"online":true`}
+	for i, w := range want {
+		if !strings.Contains(status[i].payload, w) || !status[i].retained || status[i].qos != 1 {
+			t.Errorf("presence %d is %+v, want %s retained at QoS 1", i, status[i], w)
+		}
+	}
+	if last := status[len(status)-1]; last.payload != `{"online":false,"reason":"stopped"}` {
+		t.Errorf("the last presence is %+v, want stopped", last)
+	}
+
+	ops := client.operations()
+	at := slices.Index(ops, status[1])
+	if at < 0 || at+2 >= len(ops) || ops[at+1].what != "unsubscribe" ||
+		ops[at+2].what != "disconnect" {
+		t.Errorf("the reconfigure's presence is not followed by the unsubscribe and the "+
+			"disconnect: %+v", ops[max(at, 0):])
+	}
+	for _, op := range ops[:max(at, 0)] {
+		if op.what == "disconnect" {
+			t.Errorf("disconnected before saying reconfiguring: %+v", ops)
+		}
+	}
+	if want := "Presence published: topic=" + testStatusTopic +
+		" online=false reason=reconfiguring"; !strings.Contains(log, want) {
+		t.Errorf("the log has no %q:\n%s", want, log)
+	}
+}
+
 // With neither topic in config.json - an agent installed before they existed
 // - nothing is published, there is no last will, and the log says which
 // settings would turn them on.

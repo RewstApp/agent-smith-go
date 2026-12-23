@@ -129,8 +129,9 @@ func TestExecute_ARefusedCommandSubscriptionIsAFailedConnection(t *testing.T) {
 }
 
 // A cycle the agent ends itself, for a new worker count say, disconnects
-// cleanly: the broker drops the last will and the retained presence still
-// says online. When the next subscription is refused, that has to change.
+// cleanly: the broker drops the last will, so the agent says reconfiguring
+// first (sc-151163). When the next subscription is refused, the presence
+// says why instead.
 func TestExecute_ARefusalReplacesAnEarlierOnlinePresence(t *testing.T) {
 	client := &refusingBroker{}
 	var svc *serviceContext
@@ -141,10 +142,13 @@ func TestExecute_ARefusalReplacesAnEarlierOnlinePresence(t *testing.T) {
 	svc.reconfigure <- struct{}{}
 	waitUntil(t, "the refusal", func() bool { return client.refused.Load() > 0 })
 	waitUntil(t, "the presence after it", func() bool {
-		return len(client.on(testStatusTopic)) > 1
+		return len(client.on(testStatusTopic)) > 2
 	})
-	if got := client.on(testStatusTopic)[1].payload; got != refusedPresence {
-		t.Errorf("the retained presence is %s, want %s", got, refusedPresence)
+	want := []string{`{"online":false,"reason":"reconfiguring"}`, refusedPresence}
+	for i, w := range want {
+		if got := client.on(testStatusTopic)[i+1].payload; got != w {
+			t.Errorf("presence %d is %s, want %s", i+1, got, w)
+		}
 	}
 	_ = stop()
 }

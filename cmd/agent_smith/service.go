@@ -952,18 +952,24 @@ func (svc *serviceContext) runCycle(
 		svc.noteGenericBroker(device, logger)
 	}
 
-	// A service stop replaces the retained presence before the MQTT teardown
-	// above disconnects, and after everything registered below: the reporter
-	// and the online presence are joined by then, so nothing follows it. Any
-	// other end of the cycle leaves the presence alone - a lost connection is
-	// the last will's, and a reconfigure is followed by the next cycle at
-	// once.
+	// A service stop, or a reconfigure (sc-151163), replaces the retained
+	// presence before the MQTT teardown above disconnects, and after
+	// everything registered below: the reporter and the online presence are
+	// joined by then, so nothing follows it. The clean DISCONNECT drops the
+	// last will, so a reconfigure whose next connection cannot be made would
+	// otherwise leave the presence saying online. A lost connection leaves
+	// it to the last will.
+	var offlineReason string
 	if topic := device.StatusTopic(); topic != "" {
 		defer func() {
+			reason := offlineReason
 			select {
 			case <-stopped:
-				announceOffline(client, topic, mqtt.StoppedReason, logger)
+				reason = mqtt.StoppedReason
 			default:
+			}
+			if reason != "" {
+				announceOffline(client, topic, reason, logger)
 			}
 		}()
 	}
@@ -1163,6 +1169,7 @@ func (svc *serviceContext) runCycle(
 			"proxy_url", utils.RedactURL(live.ProxyURL),
 		)
 		_ = notifier.Notify("AgentStatus:Reconnecting") // Best effort notification
+		offlineReason = mqtt.ReconfiguringReason
 		return false, true, 0
 	case <-renew:
 		logger.Info(
