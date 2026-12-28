@@ -184,6 +184,75 @@ func TestAssertPostbackResponses_FailsOnAnUnexpectedRecord(t *testing.T) {
 	}
 }
 
+// The stub engine's attempts_at are Go time.Time values, which encode with the
+// fraction's trailing zeros trimmed. pwsh's JSON reader turns a stamp with 7 or
+// fewer fractional digits into a DateTime and leaves a longer one a string, so
+// the gap check must read both kinds alike (sc-152028): the middle stamp below
+// is the DateTime kind. Parsed through a string it lost its fraction (a 20.02 s
+// gap measured as 19.6 s) and was read as local time, which moved it hours
+// either way outside UTC; the third stamp makes that fail in every time zone
+// too, so this case fails without the fix wherever it runs.
+func TestAssertPostbackResponses_MinGapReadsEveryStampKindAlike(t *testing.T) {
+	s := newEdgeStub(t)
+	s.serve(map[string]any{
+		"post_id":  "throttle-1",
+		"attempts": 3,
+		"recorded": true,
+		"attempts_at": []string{
+			"2026-12-21T12:59:08.400000001Z",
+			"2026-12-21T12:59:28.4235Z",
+			"2026-12-21T12:59:48.912345678Z",
+		},
+	}, nil)
+	code, out := run(
+		t,
+		"hermetic-assert-postback-responses.ps1",
+		"ENGINE_URL="+s.srv.URL,
+		"POST_ID=throttle-1",
+		"RECORDED=true",
+		"MIN_GAP_SECONDS=20",
+		"TIMEOUT_SECONDS=5",
+	)
+	if code != 0 {
+		t.Fatalf("gaps of 20.02 s and 20.49 s failed MIN_GAP_SECONDS=20 (exit %d):\n%s", code, out)
+	}
+	if !strings.Contains(out, ":28.423") {
+		t.Errorf("the attempts line lost the short stamp's fraction:\n%s", out)
+	}
+}
+
+func TestAssertPostbackResponses_MinGapStillFailsAShortGap(t *testing.T) {
+	s := newEdgeStub(t)
+	s.serve(map[string]any{
+		"post_id":  "throttle-1",
+		"attempts": 3,
+		"recorded": true,
+		"attempts_at": []string{
+			"2026-12-21T12:59:08.900000001Z",
+			"2026-12-21T12:59:28.4235Z",
+			"2026-12-21T12:59:48.912345678Z",
+		},
+	}, nil)
+	code, out := run(
+		t,
+		"hermetic-assert-postback-responses.ps1",
+		"ENGINE_URL="+s.srv.URL,
+		"POST_ID=throttle-1",
+		"RECORDED=true",
+		"MIN_GAP_SECONDS=20",
+		"TIMEOUT_SECONDS=5",
+	)
+	if code == 0 {
+		t.Fatalf("a 19.52 s gap passed MIN_GAP_SECONDS=20:\n%s", out)
+	}
+	if !strings.Contains(out, "FAIL: attempt 2 landed 19.5 s after attempt 1, inside the 20 s") {
+		t.Errorf("output does not name the short gap:\n%s", out)
+	}
+	if strings.Contains(out, "attempt 3 landed") {
+		t.Errorf("the 20.49 s gap after it was reported too:\n%s", out)
+	}
+}
+
 func TestLoseNextPuback_PostsTheDeviceControl(t *testing.T) {
 	s := newEdgeStub(t)
 	code, out := run(t, "hermetic-lose-next-puback.ps1", "ENGINE_URL="+s.srv.URL, "DEVICE_ID=dev-9")

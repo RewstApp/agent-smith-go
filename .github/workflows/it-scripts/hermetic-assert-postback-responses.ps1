@@ -40,7 +40,10 @@ if ($env:MAX_ATTEMPTS -and [int]$snap.attempts -gt [int]$env:MAX_ATTEMPTS) {
   $failures += "the engine saw $($snap.attempts) postback(s), expected at most $($env:MAX_ATTEMPTS)"
 }
 if ($env:MIN_GAP_SECONDS) {
-  $stamps = @($snap.attempts_at | ForEach-Object { [DateTimeOffset]::Parse($_) })
+  # Cast, never Parse (sc-152028): the JSON reader turns a stamp with 7 or
+  # fewer fractional digits (Go trims trailing zeros) into a DateTime, which
+  # Parse would first turn back into a string without the fraction or the zone.
+  $stamps = @($snap.attempts_at | ForEach-Object { [DateTimeOffset]$_ })
   Write-Output "attempts at: $(($stamps | ForEach-Object { $_.ToString('HH:mm:ss.fff') }) -join ', ')"
   for ($i = 1; $i -lt $stamps.Count; $i++) {
     $gap = ($stamps[$i] - $stamps[$i - 1]).TotalSeconds
