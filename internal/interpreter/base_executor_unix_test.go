@@ -419,12 +419,19 @@ func TestBaseExecutor_StderrBoundedIndependently(t *testing.T) {
 // TestBaseExecutor_TruncationComposesWithTimeout covers the interaction of the two
 // bounds: a script that floods output and then hangs must be killed at its
 // deadline and report both flags, with its worker released.
+//
+// The flood is one printf builtin, 20 KiB of zeros, so it is out before the
+// deadline even on a loaded machine (sc-151165). It used to be 20 loops forking
+// seq, which on a macOS host with every core busy took 4-6 s to print, and the
+// 1 s deadline then killed a command that had printed nothing: rightly not
+// truncated, so the test failed. One builtin write takes under 2 s there, and
+// the deadline leaves it 5.
 func TestBaseExecutor_TruncationComposesWithTimeout(t *testing.T) {
 	executor := newBashExecutor()
 
 	var buf bytes.Buffer
 	logger := hclog.New(&hclog.LoggerOptions{Output: &buf, Level: hclog.Warn})
-	timeout := 1
+	timeout := 5
 	maxOutput := 1024
 	device := agent.Device{
 		RewstOrgId:            "test-org-truncate-timeout",
@@ -433,10 +440,8 @@ func TestBaseExecutor_TruncationComposesWithTimeout(t *testing.T) {
 	}
 
 	msg := Message{
-		PostId: "test:truncate-timeout",
-		Commands: encodeCommand(
-			"for i in $(seq 1 20); do printf 'x%.0s' $(seq 1 1024); done; sleep 30",
-		),
+		PostId:   "test:truncate-timeout",
+		Commands: encodeCommand("printf '%020480d' 0; sleep 30"),
 	}
 
 	done := make(chan []byte, 1)
