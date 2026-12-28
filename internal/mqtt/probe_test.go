@@ -22,8 +22,12 @@ import (
 const probeProxyPass = "s3cret-probe"
 
 // probeBroker is a generic broker on wss:// that upgrades with the given
-// status (101 completes the upgrade) and counts the upgrades it completed
-// and the bytes sent after one, which the probe must never send.
+// status (101 completes the upgrade) and counts the WebSocket upgrade
+// requests it receives while set to 101 and the bytes sent after an
+// upgrade, which the probe must never send. A request is counted before
+// Upgrade writes the 101
+// (sc-153307): the probe returns as soon as it reads it, and a count made
+// after Upgrade returned could still be missing when the test looked.
 type probeBroker struct {
 	srv      *httptest.Server
 	status   atomic.Int32
@@ -41,11 +45,13 @@ func newProbeBroker(t *testing.T) *probeBroker {
 			w.WriteHeader(status)
 			return
 		}
+		if websocket.IsWebSocketUpgrade(r) {
+			b.upgrades.Add(1)
+		}
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
-		b.upgrades.Add(1)
 		defer func() { _ = c.Close() }()
 		for {
 			_, msg, err := c.ReadMessage()
@@ -75,7 +81,8 @@ func (b *probeBroker) device() agent.Device {
 }
 
 // probeProxy is an HTTP CONNECT proxy answering with status; anything but a
-// 200 ends the tunnel.
+// 200 ends the tunnel. A tunnel is counted before the 200 is written, for
+// the same reason as probeBroker's upgrades.
 type probeProxy struct {
 	ln      net.Listener
 	status  atomic.Value
@@ -104,11 +111,14 @@ func newProbeProxy(t *testing.T) *probeProxy {
 					return
 				}
 				line := p.status.Load().(string)
+				established := strings.HasSuffix(line, "Established")
+				if established {
+					p.tunnels.Add(1)
+				}
 				_, _ = io.WriteString(c, line+"\r\n\r\n")
-				if !strings.HasSuffix(line, "Established") {
+				if !established {
 					return
 				}
-				p.tunnels.Add(1)
 				up, err := net.Dial("tcp", req.Host)
 				if err != nil {
 					return
